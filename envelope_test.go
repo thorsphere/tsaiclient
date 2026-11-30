@@ -135,6 +135,12 @@ func TestClientCompleteJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Create a client with an explicitly configured reasoning effort.
+	effortClient, err := tsaiclient.NewClient(validCfg.WithReasoningEffort("high"), validProvider)
+	// Fail the test if creating the client fails.
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Define test cases.
 	tests := []struct {
 		name        string                // The name of the test case.
@@ -147,15 +153,16 @@ func TestClientCompleteJSON(t *testing.T) {
 		wantErr     bool                  // Whether an error is expected.
 	}{
 		{
-			name:       "valid envelope JSON",
-			client:     validClient,
+			name:       "valid envelope JSON carries requested reasoning effort",
+			client:     effortClient,
 			ctx:        context.Background(),
 			req:        validReq,
 			statusCode: http.StatusOK,
 			body:       `{"findings":["a","b"],"confidence":0.5}`,
 			wantJSONRes: tsaiclient.JSONResult{
-				Envelope: tsaiclient.Envelope{Findings: []string{"a", "b"}, Confidence: 0.5},
-				Usage:    wantUsage,
+				Envelope:        tsaiclient.Envelope{Findings: []string{"a", "b"}, Confidence: 0.5},
+				ReasoningEffort: "high",
+				Usage:           wantUsage,
 			},
 			wantErr: false,
 		},
@@ -225,14 +232,15 @@ func TestClientCompleteJSON(t *testing.T) {
 		},
 		{
 			name:       "truncated envelope JSON returns an error with metadata",
-			client:     validClient,
+			client:     effortClient,
 			ctx:        context.Background(),
 			req:        validReq,
 			statusCode: http.StatusPartialContent,
 			body:       `{"findings":["a`,
 			wantJSONRes: tsaiclient.JSONResult{
-				Truncated: true,
-				Usage:     wantUsage,
+				ReasoningEffort: "high",
+				Truncated:       true,
+				Usage:           wantUsage,
 			},
 			wantErr: true,
 		},
@@ -292,6 +300,10 @@ func TestClientCompleteJSON(t *testing.T) {
 			// Verify the truncation status matches wantJSONRes.
 			if got.Truncated != tt.wantJSONRes.Truncated {
 				t.Errorf("CompleteJSON truncated = %v, want %v", got.Truncated, tt.wantJSONRes.Truncated)
+			}
+			// Verify the requested reasoning effort matches wantJSONRes.
+			if got.ReasoningEffort != tt.wantJSONRes.ReasoningEffort {
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "CompleteJSON reasoning effort", Actual: got.ReasoningEffort, Want: tt.wantJSONRes.ReasoningEffort}))
 			}
 			// Verify the usage accounting matches wantJSONRes.
 			if got.Usage != tt.wantJSONRes.Usage {
