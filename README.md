@@ -154,6 +154,9 @@ affinity (session IDs are ≤ 256 bytes of printable non-whitespace ASCII).
 `Complete` returns a `Result`:
 
 - `Content` — the raw text returned by the model.
+- `ReasoningEffort` — the level configured via `WithReasoningEffort`, or an
+  empty string when unset. This records what was requested, not whether the
+  provider honored it.
 - `Truncated` — `true` when generation hit `MaxCompletionTokens`
   (`finish_reason == "length"`).
 - `Usage` — `PromptTokens`, `CompletionTokens`, `ReasoningTokens`,
@@ -168,9 +171,10 @@ into the standard structured `Envelope`:
 - `Confidence` — the model's self-reported confidence (number). The scale is
   defined by your prompt contract; the library does not interpret it.
 
-The returned `JSONResult` carries the `Envelope` alongside `Truncated` and
-`Usage`, so token accounting is available in both the success and the error
-case. A wrapping markdown code fence (` ```json ... ``` `) is stripped
+The returned `JSONResult` carries the `Envelope` alongside the completion
+metadata (`Model`, `ReasoningEffort`, `Truncated`, and `Usage`). When the
+completion succeeds but the envelope fails to decode, this metadata is still
+available. A wrapping markdown code fence (` ```json ... ``` `) is stripped
 before decoding; semantic validation is deliberately left to the caller.
 
 #### Crafting the prompt
