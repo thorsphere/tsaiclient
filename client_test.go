@@ -315,6 +315,12 @@ func TestClientComplete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Create a client with explicit reasoning effort after the default client copied its configuration.
+	effortClient, err := tsaiclient.NewClient(validCfg.WithReasoningEffort(" none "), validProvider)
+	// Fail the test if creating the client fails.
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Define test cases.
 	tests := []struct {
 		name       string                                      // The name of the test case.
@@ -326,8 +332,8 @@ func TestClientComplete(t *testing.T) {
 		wantErr    bool                                        // Whether an error is expected.
 	}{
 		{
-			name:   "successful completion",
-			client: validClient,
+			name:   "successful completion reports explicit none",
+			client: effortClient,
 			ctx:    context.Background(),
 			req:    validReq,
 			httpDo: func(_ *http.Request) (*http.Response, error) {
@@ -337,9 +343,10 @@ func TestClientComplete(t *testing.T) {
 				}, nil
 			},
 			wantResult: tsaiclient.Result{
-				Content:   "world",
-				Truncated: false,
-				Usage:     tsaiclient.Usage{PromptTokens: 3, CompletionTokens: 5, TotalTokens: 8},
+				Content:         "world",
+				ReasoningEffort: "none",
+				Truncated:       false,
+				Usage:           tsaiclient.Usage{PromptTokens: 3, CompletionTokens: 5, TotalTokens: 8},
 			},
 			wantErr: false,
 		},
@@ -553,11 +560,7 @@ func TestClientComplete(t *testing.T) {
 			}
 			// Verify the returned Result matches wantResult.
 			if got != tt.wantResult {
-				t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{
-					Var:    "Complete result",
-					Actual: got.Content,
-					Want:   tt.wantResult.Content,
-				}))
+				t.Errorf("Complete result = %+v, want %+v", got, tt.wantResult)
 			}
 		})
 	}
