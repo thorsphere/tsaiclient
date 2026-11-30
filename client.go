@@ -7,8 +7,8 @@
 // Config-model, token cap, optional temperature, reasoning effort, and per-call
 // timeout, with a Provider that formats requests and normalizes responses,
 // and completes prompts through a single deadline-bounded Complete call.
-// Results are normalized into content, truncation status, and token
-// Usage accounting, and CompleteJSON decodes the content further into the
+// Results include content, requested reasoning effort, truncation status,
+// and token Usage accounting. CompleteJSON decodes the content further into the
 // standard structured Envelope of findings and confidence. All inputs are
 // validated up front, response bodies are capped, and errors carry
 // actionable guidance without echoing credentials. The built-in OpenRouter
@@ -37,10 +37,11 @@ type Client struct {
 
 // Result holds a normalized completion response.
 type Result struct {
-	Content   string // The raw text returned by the model.
-	Model     string // The identifier of the model that actually served the call, as reported by the provider; empty when the provider reported none.
-	Truncated bool   // True when generation hit MaxCompletionTokens (finish_reason == "length").
-	Usage     Usage  // Token counts and cost for logging/metering.
+	Content         string // The raw text returned by the model.
+	Model           string // The identifier of the model that actually served the call, as reported by the provider; empty when the provider reported none.
+	ReasoningEffort string // The configured effort for the request; empty when unset. It does not indicate what the provider used.
+	Truncated       bool   // True when generation hit MaxCompletionTokens (finish_reason == "length").
+	Usage           Usage  // Token counts and cost for logging/metering.
 }
 
 // Usage is the normalized token and cost accounting reported by a provider for
@@ -88,7 +89,9 @@ func NewClient(cfg *Config, provider Provider) (*Client, error) {
 }
 
 // Complete sends req to the configured provider using ctx and returns the
-// normalized Result. It returns an error if the receiver, ctx, or req is nil
+// normalized Result. On success, ReasoningEffort reflects the request
+// configuration, not the effort actually used by the provider. It returns an
+// error if the receiver, ctx, or req is nil
 // or invalid, or if the request fails or the response is unusable. Complete
 // attempts the call exactly once; retrying transient failures is the caller's
 // responsibility. The ctx deadline bounds the whole call; when it expires the in-flight
@@ -181,5 +184,13 @@ func (c *Client) Complete(ctx context.Context, req *Request) (Result, error) {
 		})
 	}
 	// Parse the HTTP response body into a normalized Result.
-	return c.provider.ParseHTTPResponse(resp.StatusCode, respBody)
+	res, err := c.provider.ParseHTTPResponse(resp.StatusCode, respBody)
+	// Preserve the provider's partial result and error when parsing fails.
+	if err != nil {
+		return res, err
+	}
+	// Record the configured effort without inferring what the provider used.
+	res.ReasoningEffort = c.cfg.reasoningEffort
+	// Return the completion with its request metadata.
+	return res, nil
 }
