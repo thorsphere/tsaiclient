@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient
 
@@ -23,18 +25,11 @@ type Request struct {
 	sessionID    string // Optional sticky routing key for prompt-cache affinity.
 }
 
-// NewRequest returns a new Request with the given prompt. It returns an error if prompt is empty or whitespace-only.
-// The session ID is generated automatically.
+// NewRequest returns a request with prompt and a randomly generated session ID.
+// It returns an error if prompt is empty or whitespace-only.
 func NewRequest(prompt string) (*Request, error) {
-	// Initialize a new request.
-	req := &Request{}
-	// Set the prompt.
-	req.prompt = prompt
-	// Generate a new session ID.
-	if err := req.NewSessionID(); err != nil {
-		// Return an error if generating a new session ID fails.
-		return nil, tserr.Op(&tserr.OpArgs{Op: "new session ID", Fn: "request.NewSessionID", Err: err})
-	}
+	// Initialize the request with the supplied prompt and a session ID.
+	req := &Request{prompt: prompt, sessionID: rand.Text()}
 	// Validate the request.
 	if err := req.Validate(); err != nil {
 		// Return an error if validating the request fails.
@@ -55,7 +50,7 @@ func (req *Request) WithSystemPrompt(systemPrompt string) *Request {
 }
 
 // WithSessionID sets the session ID and returns req.
-// It does not validate; an invalid value fails later in Validate.
+// An empty sessionID clears the routing key. A non-empty value is checked by Validate.
 func (req *Request) WithSessionID(sessionID string) *Request {
 	// Set the session ID when the request is non-nil.
 	if req != nil {
@@ -65,8 +60,8 @@ func (req *Request) WithSessionID(sessionID string) *Request {
 	return req
 }
 
-// NewSessionID generates a new session ID for the request. It returns an error
-// if req is nil.
+// NewSessionID replaces the request's session ID with a randomly generated one.
+// It returns an error if req is nil.
 func (req *Request) NewSessionID() error {
 	// Return an error if the request is nil.
 	if req == nil {
