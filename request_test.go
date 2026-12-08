@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient_test
 
@@ -38,6 +40,11 @@ func TestNewRequest(t *testing.T) {
 			prompt:  "   \t\n  ",
 			wantErr: true,
 		},
+		{
+			name:    "Unicode whitespace-only prompt",
+			prompt:  "\u00a0\u2003",
+			wantErr: true,
+		},
 	}
 	// Iterate over test cases.
 	for _, tt := range tests {
@@ -45,15 +52,32 @@ func TestNewRequest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Run subtest in parallel.
 			t.Parallel()
-			// Create a new request and check whether the error matches expectations.
-			_, err := tsaiclient.NewRequest(tt.prompt)
-			// Check whether an expected error was missing.
-			if tt.wantErr && err == nil {
-				t.Fatal(tserr.NilFailed("NewRequest"))
+			// Create a new request from the test prompt.
+			req, err := tsaiclient.NewRequest(tt.prompt)
+			// Check that invalid prompts do not produce a request.
+			if tt.wantErr {
+				// Require an error for an invalid prompt.
+				if err == nil {
+					t.Fatal(tserr.NilFailed("NewRequest"))
+				}
+				// Require no request on failure.
+				if req != nil {
+					t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "NewRequest request"}))
+				}
+				// Skip success checks for invalid prompts.
+				return
 			}
-			// Check whether an unexpected error was returned.
-			if !tt.wantErr && err != nil {
+			// Require no error for a valid prompt.
+			if err != nil {
 				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "NewRequest", Err: err}))
+			}
+			// Require a non-nil request on success.
+			if req == nil {
+				t.Fatal(tserr.NilFailed("NewRequest request"))
+			}
+			// Require the constructor to populate the session ID.
+			if req.GetSessionID() == "" {
+				t.Fatal(tserr.Empty("session ID"))
 			}
 		})
 	}
@@ -103,6 +127,12 @@ func TestRequestValidate(t *testing.T) {
 			wantErr:   true,
 		},
 		{
+			name:      "session ID with embedded space",
+			prompt:    "Hello",
+			sessionID: "session 123",
+			wantErr:   true,
+		},
+		{
 			name:      "session ID with control character",
 			prompt:    "Hello",
 			sessionID: "session-\n-123",
@@ -137,10 +167,14 @@ func TestRequestValidate(t *testing.T) {
 			req, err := tsaiclient.NewRequest(tt.prompt)
 			// Fail the test if an error is returned.
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "NewRequest", Err: err}))
 			}
 			// Set the system prompt and session ID.
 			req.WithSystemPrompt(tt.systemPrompt).WithSessionID(tt.sessionID)
+			// Verify the builder stores the supplied ID verbatim, including an empty ID.
+			if got := req.GetSessionID(); got != tt.sessionID {
+				t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{Var: "session ID", Actual: got, Want: tt.sessionID}))
+			}
 			// Validate the request.
 			err = req.Validate()
 			// Check whether an expected error was missing.
@@ -188,10 +222,13 @@ func TestRequestWithBuildersNil(t *testing.T) {
 	t.Parallel()
 	// Declare a nil request.
 	var req *tsaiclient.Request
-	// Verify WithSystemPrompt and WithSessionID return nil without panicking.
-	if got := req.WithSystemPrompt("system").WithSessionID("session"); got != nil {
-		// Fail the test if a non-nil request was returned.
-		t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "WithSystemPrompt/WithSessionID"}))
+	// Verify each builder returns nil independently.
+	if req.WithSystemPrompt("system") != nil {
+		t.Error(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "WithSystemPrompt"}))
+	}
+	// Verify WithSessionID does not depend on another builder to supply nil.
+	if req.WithSessionID("session") != nil {
+		t.Error(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "WithSessionID"}))
 	}
 }
 
@@ -239,16 +276,19 @@ func TestRequestNewSessionID(t *testing.T) {
 			req, err := tsaiclient.NewRequest(tt.prompt)
 			// Fail the test if an error is returned.
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "NewRequest", Err: err}))
 			}
 			// Set the session ID.
 			req.WithSessionID(tt.sessionID)
 			// Record the previous session ID before regenerating.
 			prevID := req.GetSessionID()
-			// Generate a new session ID and check whether the error matches expectations.
+			// Generate a new session ID and require success.
 			if err := req.NewSessionID(); err != nil {
-				// Fail the test if the error presence does not match wantErr.
 				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "NewSessionID", Err: err}))
+			}
+			// Require the request to remain valid after regeneration.
+			if err := req.Validate(); err != nil {
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Validate after NewSessionID", Err: err}))
 			}
 			// Fail the test if the generated session ID is empty.
 			if req.GetSessionID() == "" {
