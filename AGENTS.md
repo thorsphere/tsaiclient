@@ -5,21 +5,36 @@ This repository is developed using AI-assisted engineering with strict human ove
 ---
 
 ## 🎯 Architecture & Intent
-- **Context:** Minimal, highly encapsulated Go package. The root package is a
-  component-agnostic library; all binaries live under `cmd/`.
-- **Evolution:** Packages in this organization typically end up as a Google
-  Cloud Run microservice, sometimes accompanied by a CLI helper that calls
-  the service over its API.
-- **Frameworks:** Pure Go standard library and thorsphere packages (keep dependencies to an absolute minimum).
-- **Configuration:** Strictly twelve-factor app principles via environment variables (`os.Getenv`).
+
+`github.com/thorsphere/tsaiclient` is a library-only Go module for non-streaming
+AI chat completions. It normalizes generated content, token usage, and cost,
+and can decode structured replies. OpenRouter is the only built-in provider;
+callers can implement `Provider` for other backends. See the package comment
+in [`client.go`](client.go) and the usage examples in [`README.md`](README.md).
+
+| File | Responsibility |
+| --- | --- |
+| [`client.go`](client.go) | Completion API, deadline-bounded outbound HTTP, response size limits, and normalized results. |
+| [`config.go`](config.go) | Client settings, defaults, and validation. |
+| [`request.go`](request.go) | Prompts, request validation, and session IDs. |
+| [`provider.go`](provider.go) | Provider contract, shared HTTPS and hostname validation, and HTTP status guidance. |
+| [`provider_or.go`](provider_or.go) | OpenRouter credentials, request construction, privacy routing, and response parsing. |
+| [`envelope.go`](envelope.go) | Structured completion decoding and result metadata. |
+| [`export_test.go`](export_test.go), [`helpers_test.go`](helpers_test.go) | Test-only access to internals, HTTP seam, and shared provider stub. |
+
+- **Dependencies:** Prefer the Go standard library and existing thorsphere
+  packages; keep new dependencies to a minimum.
+- **Configuration:** Callers configure the library through Go APIs. The built-in
+  OpenRouter provider reads `OPENROUTER_API_KEY` from the environment.
 
 ## 🤖 AI Agent Instructions
 When generating code, refactoring, or planning tasks, you MUST adhere to these technical constraints:
 
-### 1. Components & Google Cloud Run Constraints
-Every binary under `cmd/` is exactly one of two component types. Identify
-which component you are touching before writing code. The constraints
-differ, and rules for one MUST NOT be applied to the other. One `main` package per directory under `cmd/` rather than adding a second main to the same directory.
+### 1. Component Boundaries
+Keep the root package component-agnostic: no HTTP server wiring and no imports
+from `cmd/`. There are no binaries today. If adding one, put each executable
+in its own `cmd/<name>/` directory with one `main` package. Configure binaries
+through environment variables and apply only the rules for their component type.
 
 **a) Cloud Run service**
 - **Port Binding:** The HTTP server MUST read and bind to the `$PORT` environment variable.
@@ -40,18 +55,21 @@ differ, and rules for one MUST NOT be applied to the other. One `main` package p
 - **Service client:** Once the Cloud Run service exists, the CLI calls it
   over its HTTP API instead of talking to third-party APIs directly.
 
-**c) Shared library (root package)**
-- Must stay component-agnostic: no HTTP server wiring, no `main` imports.
-
 ### 2. Quality & Hardening Standards
-- **Testing:** Every new feature or package function requires table-driven Unit Tests. Target >85% coverage. Error-presence assertions use tserr.NilFailed/NilExpected/Empty; value mismatches use tserr.EqualStr for strings and plain t.Errorf for composite values.
+- **Testing:** Add table-driven unit tests for every new feature or package
+  function, and regression cases for bug fixes. Target >85% coverage.
+  Use `tserr.NilFailed`, `tserr.NilExpected`, or `tserr.Empty` as appropriate
+  for error assertions, `tserr.EqualStr` for string mismatches, and `t.Errorf`
+  for composite values.
 - **Error Handling:** Explicit, idiomatic Go error handling. Do not panic. Wrap errors contextually where appropriate. Use the `tserr` package for error handling.
 - **Code Formatting:** Use `gofmt` to format Go code.
-- **Logging:** Service components: structured JSON logging to stdout (GCP Cloud Logging compatible) via tslog. CLI: human-readable output; tslog for diagnostics.
+- **Logging (future binaries):** Cloud Run services use structured JSON on
+  stdout via `tslog`. CLIs use human-readable output and `tslog` for diagnostics.
 
 ### 3. Coding Style (match the existing codebase exactly)
-- **File header:** Every `.go` file starts with the thorsphere copyright
-  notice (FSL-1.1-ALv2, see any existing file) followed by the package clause.
+- **File header:** Start every `.go` file with the thorsphere copyright notice
+  and `SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0`. Follow the
+  header in [`client.go`](client.go), including its reference to `LICENSE.md`.
 - **Imports:** Precede the import block with `// Import packages` and annotate
   every import inline, e.g. `"strings" // Import the strings package for string manipulation.`
 - **Comments:** Doc comment on every declaration — functions (exported
@@ -85,30 +103,31 @@ differ, and rules for one MUST NOT be applied to the other. One `main` package p
   the atomic lines inside the body.
 - **Errors:** Check every returned error. Never panic. Wrap with the
   appropriate `tserr` constructor.
-- **Tests:** External test package `<pkg>_test`. Bridge unexported
-  functions via `export_test.go`. Unit tests must NOT depend on external
-  binaries or remote services — tests must pass in any environment (CI,
-  Cloud Build). Route every external invocation (process execution, HTTP
-  calls, filesystem access) through a package-level seam (a function
-  variable) and swap it in tests via a `Set<Name>` helper in
-  `export_test.go`. Tests that mutate a global seam must not use
-  `t.Parallel()`.
+- **Tests:** Use the external `tsaiclient_test` package and expose internals
+  only as needed through `export_test.go`. Unit tests must not depend on
+  external binaries, remote services, or ambient environment settings. Isolate
+  HTTP, subprocess, and filesystem calls behind package-level function seams.
+  Swap seams through `Set<Name>` helpers in `export_test.go` and register the
+  restore function with `t.Cleanup`, as with `SetHTTPDo`. Use `t.Setenv` for
+  environment settings. Do not use `t.Parallel()` in tests that alter
+  process-wide state or under a parallel ancestor.
 
-### 4. Commands
-- Build: `go build ./...` — Test: `go test ./...` — Vet: `go vet ./...`
-- Format check: `gofmt -l .` (must output nothing)
-- Toolchain: latest Go toolchain (per `go.mod`)
+### 4. Local Checks
+- Use a Go toolchain that meets the minimum declared in [`go.mod`](go.mod).
+- For Go changes, run `go build ./...`, `go test ./...`, and `go vet ./...`.
+- Run `gofmt -l .`; it must print nothing. Check coverage with `go test -cover ./...`.
 
-### 5. Commit Messages
+### 5. Changes and Commits
+- Prefer compatibility for exported signatures and observable behavior. In AI-assisted reviews, recommend intentional breaking changes when the benefit justifies the migration cost. Clearly label each as a breaking change in the review response, explain why it is worth making, and state what consumers must do to migrate.
+- Update affected definitions, tests, fixtures, Go documentation, and
+  [README examples](README.md) together.
 - Commits in this repository follow strict Conventional Commits:
-  `<type>(<scope>)[!]: <imperative description>` with a header ≤72 characters,
-  a body wrapped at 72 characters explaining WHAT and WHY, and a
+  `<type>(<scope>)[!]: <imperative description>` with a mandatory scope,
+  a header of at most 72 characters, a description of at least 3 characters,
+  a body wrapped at 72 characters explaining what changed and why, and a
   `BREAKING CHANGE:` footer when consumers must adapt.
-- **Scope is mandatory:** Every commit header MUST include a parenthesized
-  scope — never omit `(<scope>)`.
 - When a format or contract is defined in multiple coupled places, a change MUST be
   applied to all of them in the same commit, never one side alone.
-- Description at least 3 characters.
 
 ### 6. Deliberate Design Decisions — do NOT "fix" these
 - **Hostname validation is strict but internal-friendly:** `validHostname`
@@ -128,4 +147,6 @@ differ, and rules for one MUST NOT be applied to the other. One `main` package p
 ---
 
 ## 🛠️ Human Review & Hardening Process
-*Every line of code generated by AI agents undergoes a mandatory human review, hardening loop, and optimization pass before being submitted to the repository. The review loop applies to the internal AI-assisted process; external contribution policy is governed by CONTRIBUTING.md*
+AI-generated code requires human review, hardening, and optimization before
+submission. This is the internal review process; see
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for external contribution policy.
