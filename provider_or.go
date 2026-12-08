@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient
 
@@ -46,13 +48,18 @@ type openRouterProviderPref struct {
 	ZDR            bool   `json:"zdr,omitempty"`             // Set to true in privacy mode to restrict routing to Zero Data Retention endpoints.
 }
 
+// openRouterReasoning configures the reasoning effort for a chat request.
+type openRouterReasoning struct {
+	Effort string `json:"effort"` // The configured reasoning effort level.
+}
+
 // openRouterRequestPayload is the JSON body sent to the provider chat endpoint.
 type openRouterRequestPayload struct {
 	Model               string                  `json:"model"`                           // The model identifier for the request.
 	Messages            []openRouterMessage     `json:"messages"`                        // The conversation messages, oldest first.
 	MaxCompletionTokens int                     `json:"max_completion_tokens,omitempty"` // The maximum number of tokens the model may generate; omitted when zero.
 	Temperature         *float64                `json:"temperature,omitempty"`           // The sampling temperature; omitted when nil.
-	ReasoningEffort     string                  `json:"reasoning_effort,omitempty"`      // The reasoning effort level; omitted when empty.
+	Reasoning           *openRouterReasoning    `json:"reasoning,omitempty"`             // The reasoning settings; omitted when nil.
 	SessionID           string                  `json:"session_id,omitempty"`            // The sticky routing key for prompt-cache affinity; omitted when empty.
 	Provider            *openRouterProviderPref `json:"provider,omitempty"`              // Upstream routing and privacy preferences; omitted when nil.
 }
@@ -66,14 +73,17 @@ type openRouterMessage struct {
 // openRouterResponsePayload is the provider chat completion response body.
 // The zero value means no completion was returned.
 type openRouterResponsePayload struct {
-	Model   string `json:"model"` // The identifier of the model that actually served the completion.
-	Choices []struct {
-		Message      openRouterMessage `json:"message"`         // The generated message for this choice.
-		FinishReason string            `json:"finish_reason"`   // Why generation stopped, e.g. "stop" or "length".
-		Error        *openRouterError  `json:"error,omitempty"` // Mid-generation error embedded in the choice on 200 OK.
-	} `json:"choices"` // The completion choices returned by the model.
-	Usage openRouterUsage  `json:"usage"`           // The token accounting for the completion.
-	Error *openRouterError `json:"error,omitempty"` // Top-level error returned when upstream fails after 200 OK headers.
+	Model   string            `json:"model"`           // The identifier of the model that actually served the completion.
+	Choices []json.RawMessage `json:"choices"`         // The completion choices, of which only the first is decoded.
+	Usage   openRouterUsage   `json:"usage"`           // The token accounting for the completion.
+	Error   *openRouterError  `json:"error,omitempty"` // Top-level error returned when upstream fails after 200 OK headers.
+}
+
+// openRouterChoice is a single completion or generation error in a chat response.
+type openRouterChoice struct {
+	Message      openRouterMessage `json:"message"`         // The generated message for this choice.
+	FinishReason string            `json:"finish_reason"`   // Why generation stopped, e.g. "stop" or "length".
+	Error        *openRouterError  `json:"error,omitempty"` // Mid-generation error embedded in the choice on 200 OK.
 }
 
 // openRouterErrorMetadata holds structured diagnostic fields attached to an
@@ -144,6 +154,8 @@ func (p *OpenRouter) EnablePrivacy() error {
 }
 
 // WithReferer sets the HTTP-Referer attribution URL and returns p.
+// A non-empty referer must be an HTTPS URL without credentials, a query, or a
+// fragment. IPv6 literals must be bracketed.
 func (p *OpenRouter) WithReferer(referer string) *OpenRouter {
 	// Set the referer when the receiver is non-nil.
 	if p != nil {
@@ -211,8 +223,10 @@ func (p *OpenRouter) BuildHTTPRequest(ctx context.Context, cfg *Config, req *Req
 	if req == nil {
 		return nil, tserr.Empty("request")
 	}
+	// Read the API key once so validation and authorization use the same value.
+	apiKey := strings.TrimSpace(os.Getenv(openRouterAPIKeyEnv))
 	// Return an error if the provider is invalid.
-	if err := p.Validate(); err != nil {
+	if err := p.validate(apiKey); err != nil {
 		return nil, err
 	}
 	// Return an error if the configuration is invalid.
@@ -237,8 +251,12 @@ func (p *OpenRouter) BuildHTTPRequest(ctx context.Context, cfg *Config, req *Req
 		Messages:            messages,
 		MaxCompletionTokens: cfg.maxCompletionTokens,
 		Temperature:         lpstats.CopyFloatPtr(cfg.temperature),
-		ReasoningEffort:     cfg.reasoningEffort,
 		SessionID:           req.sessionID,
+	}
+	// Include reasoning settings only when the caller configures an effort.
+	if cfg.reasoningEffort != "" {
+		// Attach the requested effort in the OpenRouter reasoning object.
+		payload.Reasoning = &openRouterReasoning{Effort: cfg.reasoningEffort}
 	}
 	// Attach strict privacy routing preferences when privacy mode is enabled.
 	if p.privacy {
@@ -254,13 +272,11 @@ func (p *OpenRouter) BuildHTTPRequest(ctx context.Context, cfg *Config, req *Req
 		return nil, tserr.Op(&tserr.OpArgs{Op: "marshal payload", Fn: p.Name(), Err: err})
 	}
 	// Construct the HTTP POST request with the JSON body and context.
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", openRouterBaseURL, bytes.NewBuffer(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, openRouterBaseURL, bytes.NewBuffer(body))
 	// Return nil and an error if creating request fails.
 	if err != nil {
 		return nil, tserr.Op(&tserr.OpArgs{Op: "new http request", Fn: p.Name(), Err: err})
 	}
-	// Retrieve the OpenRouter API key from the environment.
-	apiKey := strings.TrimSpace(os.Getenv(openRouterAPIKeyEnv))
 	// Set the Authorization header with the API key.
 	httpReq.Header.Set(openRouterAuthHeader, openRouterAuthValue+apiKey)
 	// Set the Content-Type header to JSON.
@@ -322,8 +338,13 @@ func (p *OpenRouter) ParseHTTPResponse(statusCode int, body []byte) (Result, err
 	if len(res.Choices) == 0 {
 		return Result{}, tserr.Empty(p.Name() + " response choices")
 	}
-	// Select the first completion choice.
-	choice := res.Choices[0]
+	// Declare the first completion choice without interpreting any alternatives.
+	var choice openRouterChoice
+	// Decode only the selected choice.
+	if err := json.Unmarshal(res.Choices[0], &choice); err != nil {
+		// Return an error if the first choice does not match the expected shape.
+		return Result{}, tserr.Op(&tserr.OpArgs{Op: "unmarshal response first choice", Fn: p.Name(), Err: err})
+	}
 	// Check for a mid-generation error embedded inside the completion choice.
 	if choice.Error != nil {
 		// Return the provider error or a status fallback, using HTTP 502 when no code is available.
@@ -450,8 +471,14 @@ func (p *OpenRouter) Validate() error {
 	if p == nil {
 		return tserr.NilPtr()
 	}
-	// Retrieve the trimmed OpenRouter API key from the environment.
-	apiKey := strings.TrimSpace(os.Getenv(openRouterAPIKeyEnv))
+	// Validate the provider using the current trimmed API key.
+	return p.validate(strings.TrimSpace(os.Getenv(openRouterAPIKeyEnv)))
+}
+
+// validate returns an error if apiKey is blank or invalid as a header value,
+// or if p has invalid attribution settings. It requires a non-nil receiver
+// and an already trimmed apiKey.
+func (p *OpenRouter) validate(apiKey string) error {
 	// Return an error if the API key is not set.
 	if apiKey == "" {
 		return tserr.Empty("OpenRouter API key")
