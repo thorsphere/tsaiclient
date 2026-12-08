@@ -32,6 +32,10 @@ const (
 
 // Provider describes how to format requests for and parse responses from an AI backend and
 // how to handle privacy-related settings.
+// BuildHTTPRequest receives a per-call copy of the client configuration and
+// should use ctx to honor cancellation while building the request.
+// Callers must not pass a typed-nil Provider. Implementations with nilable
+// receivers should have Validate return an error for a nil receiver.
 type Provider interface {
 	Name() string                                                                           // The provider name used in error contexts.
 	EnablePrivacy() error                                                                   // Enable strict privacy mode for the provider.
