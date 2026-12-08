@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient
 
@@ -15,14 +17,15 @@ import (
 
 // Envelope is the standard response contract for structured completions: the
 // model delivers its findings first, then reports its confidence. The zero
-// value is an envelope with no findings and zero confidence.
+// value has nil findings and zero confidence. Use a non-nil empty findings
+// slice to marshal a valid reply with no findings.
 type Envelope struct {
 	Findings   []string `json:"findings"`   // The deliverables produced for the prompt.
 	Confidence float64  `json:"confidence"` // The model's self-reported confidence; the scale is defined by the consumer's prompt contract.
 }
 
 // JSONResult holds a decoded envelope alongside the underlying completion
-// metadata. The zero value means no completion was decoded.
+// metadata. Its Envelope is usable only when CompleteJSON returns no error.
 type JSONResult struct {
 	Envelope        Envelope // The decoded structured response.
 	Model           string   // The identifier of the model that actually served the call, as reported by the provider; empty when the provider reported none.
@@ -32,18 +35,20 @@ type JSONResult struct {
 }
 
 // CompleteJSON returns the completion of req with its response content
-// decoded into the standard structured Envelope via json.Unmarshal. The model
-// is expected to reply with a JSON object carrying the keys "findings" (an
-// array of strings) and "confidence" (a number); extra keys are ignored and
-// omitted keys keep their zero values. A wrapping markdown code fence of three
+// decoded into the standard structured Envelope. The reply must be a JSON
+// object with non-null "findings" (an array of strings) and "confidence" (a
+// number). An empty array and zero confidence are valid; extra keys are
+// ignored. A wrapping markdown code fence of three
 // backticks (with an optional language tag such as json) is tolerated and
-// stripped before decoding. The prompt must state this contract explicitly
+// stripped before decoding. A missing closing fence is tolerated if the
+// payload still decodes. The prompt must state this contract explicitly
 // because the library cannot enforce it at generation time; the package
 // README shows a prompt template for it. CompleteJSON performs no semantic
 // validation of the decoded envelope; the meaning and scale of Findings and
 // Confidence are defined by the consumer's prompt contract. It returns an
 // error if the receiver, ctx, or req is nil or invalid, if the completion
-// fails, or if the response content does not decode as an envelope. The
+// fails, or if the response content does not decode as a JSON object matching
+// the envelope field types; in particular, top-level null is rejected. The
 // returned JSONResult carries the completion metadata in both the success
 // and the error case.
 func (c *Client) CompleteJSON(ctx context.Context, req *Request) (JSONResult, error) {
@@ -57,14 +62,41 @@ func (c *Client) CompleteJSON(ctx context.Context, req *Request) (JSONResult, er
 	}
 	// Strip a wrapping markdown code fence when the model added one.
 	payload := stripCodeFences(res.Content)
-	// Decode the payload into the standard envelope.
-	var env Envelope
+	// Track missing or null fields without conflating them with an empty array or zero confidence.
+	var env *struct {
+		Findings   []string `json:"findings"`   // Nil when findings is omitted or null.
+		Confidence *float64 `json:"confidence"` // Nil when confidence is omitted or null.
+	}
 	// Return the metadata and an error when the payload does not decode.
 	if err := json.Unmarshal([]byte(payload), &env); err != nil {
 		return jsonRes, tserr.Op(&tserr.OpArgs{Op: "decode envelope", Fn: c.provider.Name(), Err: err})
 	}
+	// Reject top-level null rather than returning a zero envelope as a success.
+	if env == nil {
+		return jsonRes, tserr.InvalidFormat(&tserr.InvalidFormatArgs{
+			F:      "envelope",
+			Value:  "null",
+			Detail: "expected a JSON object",
+		})
+	}
+	// Require an explicit findings array, even when there are no findings.
+	if env.Findings == nil {
+		return jsonRes, tserr.InvalidFormat(&tserr.InvalidFormatArgs{
+			F:      "envelope findings",
+			Value:  "missing or null",
+			Detail: "expected an array of strings (use [] for no findings)",
+		})
+	}
+	// Require an explicit confidence number without imposing a scale.
+	if env.Confidence == nil {
+		return jsonRes, tserr.InvalidFormat(&tserr.InvalidFormatArgs{
+			F:      "envelope confidence",
+			Value:  "missing or null",
+			Detail: "expected a number",
+		})
+	}
 	// Attach the decoded envelope to the result.
-	jsonRes.Envelope = env
+	jsonRes.Envelope = Envelope{Findings: env.Findings, Confidence: *env.Confidence}
 	// Return the decoded result with no error to indicate success.
 	return jsonRes, nil
 }
@@ -72,8 +104,8 @@ func (c *Client) CompleteJSON(ctx context.Context, req *Request) (JSONResult, er
 // stripCodeFences returns content with surrounding whitespace and any
 // wrapping markdown code fence removed. When content opens with a fence line
 // of three backticks, optionally followed by a language tag such as json, the
-// payload up to a trailing closing fence is returned; content without an
-// opening fence is returned trimmed.
+// remaining payload is returned with a final standalone closing fence line
+// removed if present. Content without an opening fence is returned trimmed.
 func stripCodeFences(content string) string {
 	// Trim surrounding whitespace so a leading newline cannot hide the fence.
 	content = strings.TrimSpace(content)
@@ -83,14 +115,26 @@ func stripCodeFences(content string) string {
 	}
 	// Find the end of the opening fence line.
 	lineEnd := strings.IndexByte(content, '\n')
-	// Return an empty payload when the content carries only fence syntax.
+	// Use the full content as the opening line if there is no newline.
 	if lineEnd == -1 {
+		lineEnd = len(content)
+	}
+	// Keep content unchanged when the opening line has extra backticks rather than a valid tag.
+	if strings.ContainsRune(content[3:lineEnd], '`') {
+		return content
+	}
+	// Return an empty payload when there is no content after the opening line.
+	if lineEnd == len(content) {
 		return ""
 	}
 	// Keep the payload after the opening fence line.
-	rest := content[lineEnd+1:]
-	// Remove the closing fence when one terminates the content.
-	rest = strings.TrimSuffix(rest, "```")
-	// Return the trimmed unfenced payload.
-	return strings.TrimSpace(rest)
+	rest := strings.TrimSpace(content[lineEnd+1:])
+	// Locate the start of the final line, or the start of rest when it has only one line.
+	lastLine := strings.LastIndexByte(rest, '\n') + 1
+	// Remove the final line only when it consists of the closing fence and whitespace.
+	if strings.TrimSpace(rest[lastLine:]) == "```" {
+		return strings.TrimSpace(rest[:lastLine])
+	}
+	// Return the payload unchanged when there is no closing fence line.
+	return rest
 }
