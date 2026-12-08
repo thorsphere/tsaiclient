@@ -1,13 +1,15 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient
 
 // Import packages.
 import "net/http" // Import the http package for HTTP requests.
 
-// Unexported functions exported for external tests.
+// These function aliases expose package internals to external tests.
 var (
 	ValidateHTTPSURL        = validateHTTPSURL        // Exports validateHTTPSURL for external tests.
 	StatusAdvice            = statusAdvice            // Exports statusAdvice for external tests.
@@ -19,14 +21,15 @@ var (
 	StripCodeFences         = stripCodeFences         // Exports stripCodeFences for external tests.
 )
 
+// These type aliases let external tests construct OpenRouter error fixtures.
 type (
 	OpenRouterErrorMetadata = openRouterErrorMetadata // Exports openRouterErrorMetadata for external tests.
 	OpenRouterError         = openRouterError         // Exports openRouterError for external tests.
 )
 
-// GetSessionID returns the session ID of the request.
+// GetSessionID returns the session ID of req, or an empty string if req is nil.
 func (req *Request) GetSessionID() string {
-	// Set the session ID when the request is non-nil.
+	// Read the stored session ID only when req is non-nil.
 	if req != nil {
 		return req.sessionID
 	}
@@ -49,7 +52,9 @@ func (cfg *Config) GetTemperature() *float64 {
 // MaxResponseBytes is the maximum number of bytes read from a response body.
 const MaxResponseBytes = maxResponseBytes
 
-// SetHTTPDo replaces the HTTP execution seam and returns a restore function.
+// SetHTTPDo replaces the package-wide HTTP execution seam and returns a
+// function that restores it. Use only in serial tests and register the
+// returned function with t.Cleanup.
 func SetHTTPDo(fn func(*http.Request) (*http.Response, error)) func() {
 	// Save the previous HTTP execution function.
 	prev := httpDo
@@ -57,6 +62,7 @@ func SetHTTPDo(fn func(*http.Request) (*http.Response, error)) func() {
 	httpDo = fn
 	// Return a function that restores the previous HTTP execution function.
 	return func() {
+		// Restore the HTTP execution function that was active before the swap.
 		httpDo = prev
 	}
 }
