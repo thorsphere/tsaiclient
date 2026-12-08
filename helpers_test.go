@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient_test
 
@@ -14,6 +16,7 @@ import (
 )
 
 // testProvider is a configurable Provider stub for Client unit tests.
+// Its zero value passes validation, builds no request, and parses an empty result.
 type testProvider struct {
 	validateErr error                                                                                             // The error returned by Validate.
 	buildFn     func(ctx context.Context, cfg *tsaiclient.Config, req *tsaiclient.Request) (*http.Request, error) // Optional custom BuildHTTPRequest hook.
@@ -26,7 +29,8 @@ func (p *testProvider) Name() string {
 	return "TestProvider"
 }
 
-// EnablePrivacy enables privacy mode on the stub provider.
+// EnablePrivacy returns an error for a nil receiver and otherwise succeeds
+// without changing state.
 func (p *testProvider) EnablePrivacy() error {
 	// Return an error if the receiver is nil.
 	if p == nil {
