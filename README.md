@@ -9,13 +9,9 @@
 
 ---
 
-Go package for unified AI provider integration. Lightweight client to easily abstract and connect services to AI providers.
-
-`tsaiclient` gives you a single, provider-agnostic chat-completion call.
-Configure a model, pick a provider, and get back a normalized result with
-token usage and cost accounting. All inputs are validated up front, every
-call is deadline-bounded, and responses are size-capped, so the package is
-safe to expose to untrusted input.
+`tsaiclient` is a Go library for non-streaming chat completions. It includes
+an OpenRouter backend and returns generated text, token usage, and reported
+cost through a common API. Use `CompleteJSON` to decode structured replies.
 
 ---
 
@@ -23,25 +19,24 @@ safe to expose to untrusted input.
 
 - **Provider-agnostic API**: one `Client.Complete` call regardless of backend;
   providers plug in through the small `Provider` interface.
-- **OpenRouter provider included**: full support for the OpenRouter Chat
-  Completions API, including app attribution headers
+- **OpenRouter provider included**: non-streaming text completions with
+  optional app attribution headers
   (`HTTP-Referer`, `X-OpenRouter-Title`, `X-OpenRouter-Categories`,
   `X-OpenRouter-App-Visibility`).
-- **Privacy mode**: if enabled, routes exclusively to Zero Data Retention (ZDR)
-  endpoints and forbids upstream data collection/training
+- **Privacy mode**: requests Zero Data Retention (ZDR) routing and denies
+  upstream data collection
   (`data_collection: deny`, `zdr: true`).
 - **Normalized results**: `Result` reports raw content, truncation status,
   and `Usage` with prompt/completion/reasoning/total tokens.
 - **Structured envelopes**: `CompleteJSON` decodes the model reply into the
   standard `Envelope` of `findings` and `confidence`, with prompt guidance
   for enforcing the contract (see below).
-- **Hardened by default**: per-call deadlines, response
-  cap, strict HTTPS URL and hostname validation, and error values that redact
-  credentials, query strings, and fragments.
+- **HTTP safeguards**: deadlines for outbound requests and response reads,
+  a 1 MiB response body cap, and HTTPS validation for OpenRouter attribution URLs.
 - **Actionable errors**: provider failures come back with recovery guidance
   (e.g. "rate limited; retry later", "check that the API key is set correctly").
-- **Prompt-cache affinity**: optional sticky session IDs keep related calls on
-  the same upstream routing key.
+- **Prompt-cache affinity**: reuse a session ID to send the same OpenRouter
+  routing key on related calls; cache hits are not guaranteed.
 - **Minimal footprint**: standard library plus the thorsphere packages
   [`tserr`](https://github.com/thorsphere/tserr) for error handling and
   [`lpstats`](https://github.com/thorsphere/lpstats) for floating-point helpers.
@@ -57,7 +52,7 @@ Requires Go 1.27 or later.
 go get github.com/thorsphere/tsaiclient
 ```
 
-Set your provider API key in the environment (twelve-factor style):
+Set `OPENROUTER_API_KEY` before constructing an OpenRouter client:
 
 ```sh
 export OPENROUTER_API_KEY="..."
@@ -131,34 +126,40 @@ func main() {
 ### Configuration — `Config`
 
 Created with `NewConfig(model)` and customized through chainable builder
-methods:
+methods. Use `Config.Validate` to check settings explicitly. `NewClient`
+validates and copies the configuration, so later edits to the original
+`Config` do not affect that client.
 
 | Builder | Description | Constraint |
 |---|---|---|
 | `WithModel(model)` | Model identifier passed to the provider | Non-empty |
-| `WithMaxCompletionTokens(n)` | Cap on generated tokens per call | ≥ 0; `0` means no cap |
+| `WithMaxCompletionTokens(n)` | Cap on generated tokens per call | ≥ 0; `0` leaves the cap unset so provider or model limits apply |
 | `WithTemperature(t)` | Set sampling temperature, including an explicit `0.0` | `[0.0, 2.0]`; omitted by default when unset |
 | `WithoutTemperature()` | Clear temperature so the field is omitted | The model or provider default applies |
-| `WithReasoningEffort(e)` | Reasoning effort level | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`; empty omits the field |
-| `WithTimeout(d)` | Per-call deadline | ≥ 0; `0` falls back to the 60s default |
+| `WithReasoningEffort(e)` | Reasoning effort level | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; empty leaves reasoning effort unset |
+| `WithTimeout(d)` | Timeout for HTTP requests and response reads | ≥ 0; `0` falls back to the 60s default |
 
 ### Requests — `Request`
 
-Created with `NewRequest(prompt)`, which generates a cryptographically random
-session ID. Use `WithSystemPrompt` to add a system instruction and
-`WithSessionID`/`NewSessionID` to control sticky routing for prompt-cache
-affinity (session IDs are ≤ 256 bytes of printable non-whitespace ASCII).
+`NewRequest(prompt)` requires a nonblank prompt and generates a
+cryptographically random session ID. Use `WithSystemPrompt` to add a system
+instruction. Set your own routing key with `WithSessionID` (up to 256 bytes
+of printable non-whitespace ASCII), generate a fresh one with `NewSessionID`,
+or clear it with `WithSessionID("")`. Use `Request.Validate` to check a
+request before sending it.
 
 ### Results — `Result` and `Usage`
 
 `Complete` returns a `Result`:
 
 - `Content` — the raw text returned by the model.
+- `Model` — the model reported by the provider, which may differ from the
+  requested model. Empty when not reported.
 - `ReasoningEffort` — the level configured via `WithReasoningEffort`, or an
   empty string when unset. This records what was requested, not whether the
   provider honored it.
-- `Truncated` — `true` when generation hit `MaxCompletionTokens`
-  (`finish_reason == "length"`).
+- `Truncated` — `true` when the provider reports a length-limited completion
+  (OpenRouter uses `finish_reason == "length"`).
 - `Usage` — `PromptTokens`, `CompletionTokens`, `ReasoningTokens`,
   `TotalTokens`, and `Cost` (USD; `0` when the provider reports none).
 
@@ -174,15 +175,20 @@ into the standard structured `Envelope`:
 The returned `JSONResult` carries the `Envelope` alongside the completion
 metadata (`Model`, `ReasoningEffort`, `Truncated`, and `Usage`). When the
 completion succeeds but the envelope fails to decode, this metadata is still
-available. A wrapping markdown code fence (` ```json ... ``` `) is stripped
-before decoding; semantic validation is deliberately left to the caller.
+available. `CompleteJSON` expects a JSON object with both `findings` and
+`confidence` present and non-null; it ignores unknown fields. Update prompts
+and fixtures that omitted either field or used `null`. Send `[]` for no
+findings and an explicit confidence number (`0` is accepted). If marshaling
+an `Envelope` in Go, use a non-nil empty slice for `Findings` so it encodes as
+`[]`, not `null`. A wrapping markdown code fence of three backticks on
+separate lines is stripped before decoding. If the closing fence is missing,
+a decodable payload is still accepted. Semantic validation, including the
+confidence scale, is deliberately left to the caller.
 
 #### Crafting the prompt
 
-The library cannot enforce the JSON shape at generation time, so **the prompt
-is the enforcement mechanism**. State the contract explicitly and include a
-literal example — models follow examples far more reliably than prose
-descriptions. A template:
+The library checks the JSON shape after generation. Ask for the expected
+format in your prompt and include a literal example:
 
 ```text
 You are a code reviewer analyzing a git diff.
@@ -190,7 +196,7 @@ You are a code reviewer analyzing a git diff.
 <...task instructions...>
 
 Respond with ONLY a single JSON object, no prose before or after it, in
-exactly this shape:
+exactly this shape. Always include both keys and never use null for either:
 
 {"findings": ["finding text"], "confidence": 0.9}
 
@@ -214,10 +220,9 @@ Rules of thumb that make the contract stick:
   apologize in prose instead of returning an envelope.
 - **Keep the contract in the system prompt or at the end of the user
   prompt** — models attend to the most recent instructions.
-- On decode failure, the error is safe to feed back in a retry loop
-  ("your last reply was not valid JSON; respond again with only the JSON
-  object"). Check `Truncated` first: a truncated reply needs a larger
-  `MaxCompletionTokens`, not a retry with identical settings.
+- On decode failure, check `Truncated` first. If the reply hit a length limit,
+  raise the token budget if possible or ask for a shorter reply. Otherwise,
+  retry with a reminder to return only the JSON object.
 
 ### Providers — `Provider` interface
 
@@ -233,30 +238,48 @@ type Provider interface {
 }
 ```
 
-Built in: `OpenRouter` (`NewOpenRouter()`), with attribution options
-`WithReferer` (HTTPS URL, required when any other attribution field is set),
+`BuildHTTPRequest` receives a per-call copy of the client configuration. Use
+the supplied context to honor cancellation while building the request.
+`Config` and `Request` do not expose getters for their fields, so providers
+outside this package must obtain any settings and prompts they need separately.
+Do not pass a typed-nil provider to `NewClient`. If your provider has a nilable
+receiver, make `Validate` return an error for a nil receiver.
+
+### Built-in provider — `OpenRouter`
+
+Create it with `NewOpenRouter()`. Attribution options are
+`WithReferer` (HTTPS URL without credentials, a query, or a fragment; required
+when any other attribution field is set. Use brackets around IPv6 literals),
 `WithTitle`, `WithCategories` (≤ 2 lowercase-hyphen slugs, ≤ 30 chars each),
 and `WithHidden`.
 
+OpenRouter sends a configured reasoning effort as `reasoning.effort` and
+omits the `reasoning` object when no effort is set. Only the first completion
+choice is used; later choices do not replace a failed or empty first choice.
+
 ### Error handling
 
-All errors are returned as wrapped [`tserr`](https://github.com/thorsphere/tserr)
-values. Provider failures carry actionable guidance (rate limits, auth,
-insufficient credits, timeouts, transient outages), and mid-generation
-provider errors embedded in `200 OK` bodies are detected and surfaced.
+The client and its OpenRouter provider use [`tserr`](https://github.com/thorsphere/tserr)
+for errors. Errors returned by custom provider hooks pass through unchanged.
+OpenRouter failures can include recovery guidance and upstream error details,
+including generation errors embedded in `200 OK` responses. Do not assume
+upstream error text is redacted before logging it or returning it to users.
 
 ---
 
 ## Hardening notes
 
-- `Complete` attempts each call **exactly once**; retrying transient failures
-  (429, 5xx, timeouts) is the caller's responsibility.
-- The `ctx` deadline bounds the whole call; the per-call timeout
-  (default 60s) is layered on top and cancels in-flight requests.
+- `Complete` leaves retries for transient failures (429, 5xx, timeouts) to the
+  caller. The underlying Go HTTP client still follows redirects by default.
+- The earlier of the caller's deadline and the configured timeout (default
+  60s) bounds the HTTP request and response body read. Provider hooks run
+  synchronously; the client cannot interrupt a hook that ignores cancellation.
 - Response bodies are capped at 1 MiB; oversized bodies are rejected with a
   `TooLarge` error before being returned to the caller.
-- The API key is read from `OPENROUTER_API_KEY` at request time and must remain
-  server-side.
+- OpenRouter reads `OPENROUTER_API_KEY` during client construction and again
+  on each call. Keep the key server-side.
+- Enforce application-level limits on prompt size and request volume before
+  accepting untrusted input. The response cap does not limit prompt size.
 
 ---
 
@@ -265,14 +288,9 @@ provider errors embedded in `200 OK` bodies are detected and surfaced.
 - **OpenRouter is the only built-in provider.** Other backends require a custom
   `Provider` implementation.
 - **No streaming.** Responses are returned whole after generation completes.
-- **First completion choice only.** When a provider returns multiple choices,
-  only the first is used; later choices cannot replace an empty or failed first
-  choice.
-- **No automatic retries.** Transient failure handling is left to the caller so
-  retry policy stays under application control.
-- **Privacy mode has no geographic restrictions.** OpenRouter does not support
-  region-locked (e.g. EU-only) routing; privacy mode covers ZDR endpoints and
-  data-collection denial only.
+- **No geographic routing controls.** The built-in provider requests ZDR and
+  data-collection denial in privacy mode, but does not expose region selection
+  or verify upstream handling.
 - **Non-streaming reasoning models** may consume `MaxCompletionTokens` on
   reasoning before emitting content; this is reported as an error rather than
   an empty result.
@@ -288,21 +306,15 @@ provider errors embedded in `200 OK` bodies are detected and surfaced.
 
 ## ⚖️ License & Commercial Usage
 
-Copyright (c) 2026 thorsphere. All rights reserved.
+Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
 
-This project is licensed under the **Functional Source License v1.1 (FSL-1.1-ALv2)**. 
-
-* The use, modification, and redistribution of this Go package is completely free for private, educational, non-commercial, and internal purposes. 
-* If you are a company or institution looking to use this package in a commercial product, service, or business environment, you must secure a commercial license.
-* Each version of this software automatically converts to the fully open-source Apache License, Version 2.0 on the second anniversary of its release.
-
-For full details, please see the [LICENSE](LICENSE.md) file.
+This project is publicly available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) (`PolyForm-Noncommercial-1.0.0`). That license permits noncommercial purposes and certain uses by qualifying organizations. If your intended use is not permitted by the public license, contact thorsphere for a separate license.
 
 ### 💼 Commercial Licensing & Inquiries
 
-To purchase a commercial license or discuss support options, please reach out directly:
+To purchase a commercial license or discuss custom terms, please reach out directly:
 
-* 📩 **Contact:** business at thorsphere dot com
-* 💬 **Response Time:** Usually within a couple of business days.
+- 📩 **Contact:** business at thorsphere dot com
+- 💬 **Response Time:** Usually within a couple of business days.
 
 *Please include your company name and a brief overview of your use case so I can provide the right licensing details.*
