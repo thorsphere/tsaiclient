@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient_test
 
@@ -47,8 +49,16 @@ func TestValidateHTTPSURL(t *testing.T) {
 		{name: "URL with bare question mark", rawURL: "https://endpoint.ai/api/v1?", wantErr: true},
 		{name: "URL with fragment", rawURL: "https://endpoint.ai/api/v1#section", wantErr: true},
 		{name: "URL with bare hash", rawURL: "https://endpoint.ai/api/v1#", wantErr: true},
+		{name: "URL with escaped delimiters in path", rawURL: "https://endpoint.ai/api/%3F%23", wantErr: false},
+		{name: "internal DNS name with trailing dot", rawURL: "https://my_service.local./", wantErr: false},
+		{name: "IPv4 literal with explicit port", rawURL: "https://192.0.2.1:8443/", wantErr: false},
+		{name: "bracketed IPv6 literal without a port", rawURL: "https://[2001:db8::1]/", wantErr: false},
 		{name: "bracketed IPv6 literal", rawURL: "https://[2001:db8::1]:8443/api/v1", wantErr: false},
+		{name: "bracketed IPv6 literal with a zone", rawURL: "https://[fe80::1%25eth0]:8443/", wantErr: false},
 		{name: "unbracketed IPv6 literal in host", rawURL: "https://::1/", wantErr: true},
+		{name: "unbracketed IPv6 with trailing digits", rawURL: "https://2001:db8::1:8443/", wantErr: true},
+		{name: "bracketed DNS name", rawURL: "https://[endpoint.ai]:8443/", wantErr: true},
+		{name: "bracketed IPv4 literal", rawURL: "https://[192.0.2.1]/", wantErr: true},
 		{name: "IPv6 literal with an empty zone", rawURL: "https://[fe80::1%25]/", wantErr: true},
 		{name: "zone identifier on an IPv4 literal", rawURL: "https://192.0.2.1%25eth0/", wantErr: true},
 	}
@@ -212,10 +222,10 @@ func TestStatusError(t *testing.T) {
 			wantSub:  "HTTP 502: the provider is temporarily unavailable; retry later",
 		},
 		{
-			name:     "status without actionable advice falls back to status mismatch (418)",
+			name:     "status without specific advice falls back to generic guidance (418)",
 			provider: "OpenRouter",
 			status:   http.StatusTeapot,
-			wantSub:  "418",
+			wantSub:  "HTTP 418: unexpected response from the provider; retry later or report the status code",
 		},
 	}
 	// Iterate over test cases.
@@ -251,11 +261,11 @@ func TestStatusError(t *testing.T) {
 }
 
 // TestValidateHTTPSURLRedaction verifies that validateHTTPSURL returns errors
-// that never echo credentials or other secret URL components.
+// that identify the setting without echoing any part of the invalid URL.
 func TestValidateHTTPSURLRedaction(t *testing.T) {
 	// Run subtests in parallel.
 	t.Parallel()
-	// Define the cases covering acceptance and every rejection branch.
+	// Define cases covering rejected URLs with sensitive values in different components.
 	tests := []struct {
 		name    string   // The name of the test case.
 		rawURL  string   // The raw URL passed to validateHTTPSURL.
@@ -294,10 +304,10 @@ func TestValidateHTTPSURLRedaction(t *testing.T) {
 			secrets: []string{"sk-live-9f8e7d6c"},
 		},
 		{
-			name:    "rejects a non-HTTPS scheme without echoing credentials",
-			rawURL:  "http://alice-internal:s3cr3t-pw@example.com/?token=tok-998877",
+			name:    "rejects a non-HTTPS scheme without echoing URL components",
+			rawURL:  "private-scheme://alice-internal:s3cr3t-pw@private-host.example:8443/private-path?token=tok-998877",
 			wantErr: true,
-			secrets: []string{"alice-internal", "s3cr3t-pw", "tok-998877"},
+			secrets: []string{"private-scheme", "alice-internal", "s3cr3t-pw", "private-host", "8443", "private-path", "tok-998877"},
 		},
 		{
 			name:    "rejects user credentials without echoing the username",
@@ -307,8 +317,9 @@ func TestValidateHTTPSURLRedaction(t *testing.T) {
 		},
 		{
 			name:    "rejects a missing host",
-			rawURL:  "https:/only-a-path",
+			rawURL:  "https:/private-path",
 			wantErr: true,
+			secrets: []string{"private-path"},
 		},
 		{
 			name:    "rejects an empty port",
@@ -321,10 +332,10 @@ func TestValidateHTTPSURLRedaction(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "rejects a query string without echoing it",
-			rawURL:  "https://api.example.com/?token=tok-998877",
+			name:    "rejects a query string without echoing the path or query",
+			rawURL:  "https://api.example.com/private-path?token=tok-998877",
 			wantErr: true,
-			secrets: []string{"tok-998877"},
+			secrets: []string{"private-path", "tok-998877"},
 		},
 		{
 			name:    "rejects a fragment without echoing it",
@@ -353,6 +364,14 @@ func TestValidateHTTPSURLRedaction(t *testing.T) {
 			if err == nil {
 				// Return to continue with the next case.
 				return
+			}
+			// Check that redaction preserves the setting name for diagnostics.
+			if !strings.Contains(err.Error(), "base URL") {
+				t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{
+					Var:    "validation error setting",
+					Actual: err.Error(),
+					Want:   "an error identifying base URL",
+				}))
 			}
 			// Assert that no secret substring leaked into the error text.
 			for _, secret := range tc.secrets {
