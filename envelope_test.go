@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient_test
 
@@ -46,6 +48,21 @@ func TestStripCodeFences(t *testing.T) {
 			name:  "bare fence is stripped",
 			input: "```\n{\"findings\":[]}\n```",
 			want:  `{"findings":[]}`,
+		},
+		{
+			name:  "CRLF fence lines with whitespace are stripped",
+			input: "```json \r\n{}\r\n  ``` \r\n",
+			want:  "{}",
+		},
+		{
+			name:  "inline trailing backticks are not a closing fence",
+			input: "```json\n{} ```",
+			want:  "{} ```",
+		},
+		{
+			name:  "four backticks are not a supported opening fence",
+			input: "````json\n{}\n````",
+			want:  "````json\n{}\n````",
 		},
 		{
 			name:  "leading newline before fence is tolerated",
@@ -115,7 +132,7 @@ func TestClientCompleteJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Record the usage reported by the stub provider for assertions.
-	wantUsage := tsaiclient.Usage{PromptTokens: 3, CompletionTokens: 5, TotalTokens: 8}
+	wantUsage := tsaiclient.Usage{PromptTokens: 3, CompletionTokens: 5, ReasoningTokens: 2, TotalTokens: 8, Cost: 0.002}
 	// Construct a provider that returns validHTTPReq and a parsed Result carrying the response body as content.
 	validProvider := &testProvider{
 		buildFn: func(_ context.Context, _ *tsaiclient.Config, _ *tsaiclient.Request) (*http.Request, error) {
@@ -206,17 +223,99 @@ func TestClientCompleteJSON(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:       "envelope with missing findings decodes without validation",
+			name:        "missing findings returns an error",
+			client:      validClient,
+			ctx:         context.Background(),
+			req:         validReq,
+			statusCode:  http.StatusOK,
+			body:        `{"confidence":0.5}`,
+			wantJSONRes: tsaiclient.JSONResult{Usage: wantUsage},
+			wantErr:     true,
+		},
+		{
+			name:        "null findings returns an error",
+			client:      validClient,
+			ctx:         context.Background(),
+			req:         validReq,
+			statusCode:  http.StatusOK,
+			body:        `{"findings":null,"confidence":0.5}`,
+			wantJSONRes: tsaiclient.JSONResult{Usage: wantUsage},
+			wantErr:     true,
+		},
+		{
+			name:        "missing confidence returns an error",
+			client:      validClient,
+			ctx:         context.Background(),
+			req:         validReq,
+			statusCode:  http.StatusOK,
+			body:        `{"findings":["a"]}`,
+			wantJSONRes: tsaiclient.JSONResult{Usage: wantUsage},
+			wantErr:     true,
+		},
+		{
+			name:        "null confidence returns an error",
+			client:      validClient,
+			ctx:         context.Background(),
+			req:         validReq,
+			statusCode:  http.StatusOK,
+			body:        `{"findings":["a"],"confidence":null}`,
+			wantJSONRes: tsaiclient.JSONResult{Usage: wantUsage},
+			wantErr:     true,
+		},
+		{
+			name:       "explicit empty findings and zero confidence decode without a closing fence",
 			client:     validClient,
 			ctx:        context.Background(),
 			req:        validReq,
 			statusCode: http.StatusOK,
-			body:       `{"confidence":0.5}`,
+			body:       "```json\n{\"findings\":[],\"confidence\":0}",
 			wantJSONRes: tsaiclient.JSONResult{
-				Envelope: tsaiclient.Envelope{Confidence: 0.5},
+				Envelope: tsaiclient.Envelope{Findings: []string{}},
 				Usage:    wantUsage,
 			},
-			wantErr: false,
+		},
+		{
+			name:       "fenced null is not a JSON object",
+			client:     effortClient,
+			ctx:        context.Background(),
+			req:        validReq,
+			statusCode: http.StatusOK,
+			body:       "```json\nnull\n```",
+			wantJSONRes: tsaiclient.JSONResult{
+				ReasoningEffort: "high",
+				Usage:           wantUsage,
+			},
+			wantErr: true,
+		},
+		{
+			name:        "array is not a JSON object",
+			client:      validClient,
+			ctx:         context.Background(),
+			req:         validReq,
+			statusCode:  http.StatusOK,
+			body:        `[]`,
+			wantJSONRes: tsaiclient.JSONResult{Usage: wantUsage},
+			wantErr:     true,
+		},
+		{
+			name:        "wrong field type does not publish a partially decoded envelope",
+			client:      validClient,
+			ctx:         context.Background(),
+			req:         validReq,
+			statusCode:  http.StatusOK,
+			body:        `{"findings":["a"],"confidence":"high"}`,
+			wantJSONRes: tsaiclient.JSONResult{Usage: wantUsage},
+			wantErr:     true,
+		},
+		{
+			name:        "inline closing backticks are not stripped",
+			client:      validClient,
+			ctx:         context.Background(),
+			req:         validReq,
+			statusCode:  http.StatusOK,
+			body:        "```json\n{\"findings\":[],\"confidence\":0} ```",
+			wantJSONRes: tsaiclient.JSONResult{Usage: wantUsage},
+			wantErr:     true,
 		},
 		{
 			name:       "malformed JSON returns an error",
@@ -259,6 +358,12 @@ func TestClientCompleteJSON(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "nil context",
+			client:  validClient,
+			req:     validReq,
+			wantErr: true,
+		},
+		{
 			name:    "invalid request",
 			client:  validClient,
 			ctx:     context.Background(),
@@ -278,7 +383,7 @@ func TestClientCompleteJSON(t *testing.T) {
 				}, nil
 			})
 			// Restore the previous HTTP execution function when the subtest ends.
-			defer restore()
+			t.Cleanup(restore)
 			// Execute CompleteJSON under test.
 			got, err := tt.client.CompleteJSON(tt.ctx, tt.req)
 			// Check whether an expected error was missing.
@@ -288,6 +393,10 @@ func TestClientCompleteJSON(t *testing.T) {
 			// Check whether an unexpected error was returned.
 			if !tt.wantErr && err != nil {
 				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "CompleteJSON", Err: err}))
+			}
+			// Distinguish a successful empty findings array from a nil slice.
+			if (got.Envelope.Findings == nil) != (tt.wantJSONRes.Envelope.Findings == nil) {
+				t.Errorf("CompleteJSON findings = %#v, want %#v", got.Envelope.Findings, tt.wantJSONRes.Envelope.Findings)
 			}
 			// Verify the decoded findings match wantJSONRes.
 			if !slices.Equal(got.Envelope.Findings, tt.wantJSONRes.Envelope.Findings) {
@@ -379,7 +488,7 @@ func TestCompleteJSONModel(t *testing.T) {
 				}, nil
 			})
 			// Restore the previous HTTP execution function when the subtest ends.
-			defer restore()
+			t.Cleanup(restore)
 			// Execute CompleteJSON under test.
 			got, err := client.CompleteJSON(context.Background(), validReq)
 			// Fail the test if an unexpected error was returned.
