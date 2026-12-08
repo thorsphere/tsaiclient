@@ -1,21 +1,24 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient_test
 
 // Import packages.
 import (
-	"bytes"          // Import the bytes package for byte slices.
-	"context"        // Import the context package for request cancellation.
-	"errors"         // Import the errors package for error handling.
-	"io"             // Import the io package for reading response bodies.
-	"math"           // Import the math package for signed zero checks.
-	"net/http"       // Import the http package for HTTP requests.
-	"strings"        // Import the strings package for string operations.
-	"testing"        // Import the testing package for subtests.
-	"testing/iotest" // Import the iotest package for testing I/O.
-	"time"           // Import the time package for timeouts.
+	"bytes"            // Import the bytes package for byte slices.
+	"context"          // Import the context package for request cancellation.
+	"errors"           // Import the errors package for error handling.
+	"io"               // Import the io package for reading response bodies.
+	"math"             // Import the math package for signed zero checks.
+	"net/http"         // Import the http package for HTTP requests.
+	"strings"          // Import the strings package for string operations.
+	"testing"          // Import the testing package for subtests.
+	"testing/iotest"   // Import the iotest package for testing I/O.
+	"testing/synctest" // Import the synctest package for deterministic context deadlines.
+	"time"             // Import the time package for timeouts.
 
 	"github.com/thorsphere/lpstats"    // Import the lpstats package for floating-point pointers.
 	"github.com/thorsphere/tsaiclient" // Import the tsaiclient package for testing.
@@ -266,6 +269,20 @@ func TestNewClientTemperatureSnapshot(t *testing.T) {
 					}
 				}
 			}
+			// Change the provider's copy through the public builder, even when it was unset.
+			capturedCfg.WithTemperature(1.9)
+			// Invoke another completion to check that the provider cannot mutate the client snapshot.
+			_, err = client.Complete(context.Background(), req)
+			// Verify the provider still handles the request and returns the sentinel.
+			if !errors.Is(err, stopBuild) {
+				// Report the unexpected result of the second call.
+				t.Fatalf("second Complete error = %v, want %v", err, stopBuild)
+			}
+			// Verify the second call receives the original configuration again.
+			if got := capturedCfg.GetTemperature(); !lpstats.NearEqualFloatPtr(got, tt.want, 0) {
+				// Report a provider mutation that leaked into the next call.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "second call temperature", Actual: lpstats.FmtFloatPtr(got, 3), Want: lpstats.FmtFloatPtr(tt.want, 3)}))
+			}
 		})
 	}
 }
@@ -290,6 +307,11 @@ func TestClientComplete(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	// Cancel the context immediately.
 	cancel()
+	// Set up sentinel errors so the tests can distinguish failure paths.
+	parseErr := errors.New("parse failed")
+	readErr := errors.New("read failed")
+	// Declare a typed-nil provider whose Validate method rejects a nil receiver.
+	var typedNilProvider *testProvider
 	// Construct a valid HTTP request to return from the stub provider.
 	validHTTPReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://api.example.com/v1/chat", nil)
 	// Fail the test if creating the HTTP request fails.
@@ -330,6 +352,8 @@ func TestClientComplete(t *testing.T) {
 		httpDo     func(*http.Request) (*http.Response, error) // The HTTP execution seam for the test.
 		wantResult tsaiclient.Result                           // The expected completion result.
 		wantErr    bool                                        // Whether an error is expected.
+		wantCause  error                                       // The expected wrapped cause, if any.
+		wantError  string                                      // The expected error text, if specified.
 	}{
 		{
 			name:   "successful completion reports explicit none",
@@ -386,6 +410,13 @@ func TestClientComplete(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "typed-nil provider on bare client",
+			client:  tsaiclient.NewBareClient(validCfg, typedNilProvider),
+			ctx:     context.Background(),
+			req:     validReq,
+			wantErr: true,
+		},
+		{
 			name:    "nil context",
 			client:  validClient,
 			ctx:     nil,
@@ -393,11 +424,12 @@ func TestClientComplete(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "canceled context",
-			client:  validClient,
-			ctx:     canceledCtx,
-			req:     validReq,
-			wantErr: true,
+			name:      "canceled context",
+			client:    validClient,
+			ctx:       canceledCtx,
+			req:       validReq,
+			wantErr:   true,
+			wantCause: context.Canceled,
 		},
 		{
 			name: "BuildHTTPRequest returns error",
@@ -475,7 +507,8 @@ func TestClientComplete(t *testing.T) {
 					Body:       io.NopCloser(bytes.NewReader(make([]byte, tsaiclient.MaxResponseBytes+1))),
 				}, nil
 			},
-			wantErr: true,
+			wantErr:   true,
+			wantError: tserr.TooLarge(&tserr.TooLargeArgs{F: "response body", Actual: tsaiclient.MaxResponseBytes + 1, MaxBytes: tsaiclient.MaxResponseBytes}).Error(),
 		},
 		{
 			name: "ParseHTTPResponse returns error",
@@ -484,7 +517,8 @@ func TestClientComplete(t *testing.T) {
 					return validHTTPReq, nil
 				},
 				parseFn: func(_ int, _ []byte) (tsaiclient.Result, error) {
-					return tsaiclient.Result{}, errors.New("parse failed")
+					// Preserve partial usage metadata when parsing fails.
+					return tsaiclient.Result{Usage: tsaiclient.Usage{PromptTokens: 3}}, parseErr
 				},
 			}),
 			ctx: context.Background(),
@@ -495,7 +529,9 @@ func TestClientComplete(t *testing.T) {
 					Body:       io.NopCloser(strings.NewReader("bad gateway")),
 				}, nil
 			},
-			wantErr: true,
+			wantResult: tsaiclient.Result{Usage: tsaiclient.Usage{PromptTokens: 3}},
+			wantErr:    true,
+			wantCause:  parseErr,
 		},
 		{
 			name:   "reading response body fails",
@@ -505,10 +541,11 @@ func TestClientComplete(t *testing.T) {
 			httpDo: func(_ *http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(iotest.ErrReader(errors.New("read failed"))),
+					Body:       io.NopCloser(iotest.ErrReader(readErr)),
 				}, nil
 			},
-			wantErr: true,
+			wantErr:   true,
+			wantCause: readErr,
 		},
 		{
 			name:   "Content-Length declares oversized response body",
@@ -522,7 +559,8 @@ func TestClientComplete(t *testing.T) {
 					Body:          io.NopCloser(iotest.ErrReader(errors.New("body must not be read"))),
 				}, nil
 			},
-			wantErr: true,
+			wantErr:   true,
+			wantError: tserr.TooLarge(&tserr.TooLargeArgs{F: "response body", Actual: tsaiclient.MaxResponseBytes + 1, MaxBytes: tsaiclient.MaxResponseBytes}).Error(),
 		},
 		{
 			name:    "invalid provider on bare client",
@@ -543,11 +581,20 @@ func TestClientComplete(t *testing.T) {
 	for _, tt := range tests {
 		// Run each test case as a serial subtest because httpDo is a package-level seam.
 		t.Run(tt.name, func(t *testing.T) {
-			// Install the test HTTP seam when provided.
-			if tt.httpDo != nil {
-				restore := tsaiclient.SetHTTPDo(tt.httpDo)
-				defer restore()
+			// Use the provided HTTP seam or fail immediately if a guard unexpectedly sends a request.
+			httpDo := tt.httpDo
+			// Prevent all cases from making live HTTP requests.
+			if httpDo == nil {
+				// Provide a fail-closed seam for cases that should stop before HTTP.
+				httpDo = func(_ *http.Request) (*http.Response, error) {
+					// Fail immediately when the request gets past the expected guard.
+					t.Fatal("unexpected HTTP request")
+					// Satisfy the HTTP seam signature.
+					return nil, nil
+				}
 			}
+			// Restore the original HTTP seam after this subtest.
+			t.Cleanup(tsaiclient.SetHTTPDo(httpDo))
 			// Execute Complete under test.
 			got, err := tt.client.Complete(tt.ctx, tt.req)
 			// Check whether an expected error was missing.
@@ -558,6 +605,16 @@ func TestClientComplete(t *testing.T) {
 			if !tt.wantErr && err != nil {
 				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Complete", Err: err}))
 			}
+			// Check the wrapped cause when the test expects one.
+			if tt.wantCause != nil && !errors.Is(err, tt.wantCause) {
+				// Report the unexpected cause.
+				t.Errorf("Complete error = %v, want a wrap of %v", err, tt.wantCause)
+			}
+			// Verify the oversized response reached the size check, not the failing reader.
+			if tt.wantError != "" && err.Error() != tt.wantError {
+				// Report the unexpected error text.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Complete error", Actual: err.Error(), Want: tt.wantError}))
+			}
 			// Verify the returned Result matches wantResult.
 			if got != tt.wantResult {
 				t.Errorf("Complete result = %+v, want %+v", got, tt.wantResult)
@@ -566,11 +623,11 @@ func TestClientComplete(t *testing.T) {
 	}
 }
 
-// TestClientCompleteTimeout tests that Complete propagates the configured
-// timeout as a deadline on the request context.
+// TestClientCompleteTimeout tests that Complete bounds HTTP even when the
+// provider builds a request with an independent context.
 func TestClientCompleteTimeout(t *testing.T) {
 	// The timeout under test.
-	const testTimeout = 5 * time.Second
+	const testTimeout = 5 * time.Minute
 	// Create a valid configuration.
 	cfg, err := tsaiclient.NewConfig("open/for-5")
 	// Fail the test if creating the configuration fails.
@@ -585,11 +642,24 @@ func TestClientCompleteTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Build a provider that forwards the context so the deadline reaches the HTTP request.
+	// Declare the provider context and effective call deadline observed during construction.
+	var providerCtx context.Context
+	// Save the call deadline from the context given to the provider.
+	var callDeadline time.Time
+	// Allow a scenario to cancel the caller while the provider is building the request.
+	var cancelDuringBuild context.CancelFunc
+	// Build a provider that returns a request detached from the call context.
 	provider := &testProvider{
 		buildFn: func(ctx context.Context, _ *tsaiclient.Config, _ *tsaiclient.Request) (*http.Request, error) {
-			// Build the HTTP request with the context under test.
-			return http.NewRequestWithContext(ctx, http.MethodPost, "https://api.example.com/v1/chat", nil)
+			// Read the call deadline before the client attaches it to the HTTP request.
+			callDeadline, _ = ctx.Deadline()
+			// Cancel the caller now if this case tests cancellation before HTTP.
+			if cancelDuringBuild != nil {
+				// Cancel the caller without touching the provider's detached request context.
+				cancelDuringBuild()
+			}
+			// Build a detached request using the provider's own context.
+			return http.NewRequestWithContext(providerCtx, http.MethodPost, "https://api.example.com/v1/chat", nil)
 		},
 		parseFn: func(_ int, body []byte) (tsaiclient.Result, error) {
 			// Return the body as the completion content.
@@ -602,32 +672,122 @@ func TestClientCompleteTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Install the HTTP seam that inspects the request context.
-	restore := tsaiclient.SetHTTPDo(func(req *http.Request) (*http.Response, error) {
-		// Read the deadline from the request context.
-		deadline, ok := req.Context().Deadline()
-		// Fail the test when the request carries no deadline.
-		if !ok {
-			t.Fatal("request context has no deadline")
+	// Define the independent deadlines and cancellation scenarios.
+	tests := []struct {
+		name            string        // The subtest name.
+		callerTimeout   time.Duration // The caller timeout; zero leaves it unset.
+		providerTimeout time.Duration // The provider timeout; zero leaves it unset.
+		cancelInBuild   bool          // Whether to cancel before HTTP starts.
+		wantCause       error         // The expected context error, if any.
+	}{
+		{name: "configured timeout"},
+		{name: "earlier caller deadline", callerTimeout: time.Minute},
+		{name: "earlier provider deadline", providerTimeout: time.Minute},
+		{name: "caller cancellation during build", cancelInBuild: true, wantCause: context.Canceled},
+		{name: "caller cancellation", wantCause: context.Canceled},
+		{name: "configured timeout expires", wantCause: context.DeadlineExceeded},
+	}
+	// Run cases serially because the HTTP seam is shared.
+	for _, tt := range tests {
+		// Define the scenario to run under the fake clock for this case.
+		run := func(t *testing.T) {
+			// Create a cancelable caller context, optionally with an earlier deadline.
+			ctx, cancel := context.WithCancel(context.Background())
+			// Release the caller context after the test.
+			t.Cleanup(cancel)
+			// Reset the optional build hook between cases.
+			cancelDuringBuild = nil
+			// Arrange for the provider to cancel the caller before returning the request.
+			if tt.cancelInBuild {
+				// Save this case's cancel function for the build hook.
+				cancelDuringBuild = cancel
+			}
+			// Start with the provider context detached and without a deadline.
+			providerCtx = context.Background()
+			// Track an explicit caller deadline when configured.
+			var callerDeadline time.Time
+			// Set up the earlier caller deadline when requested.
+			if tt.callerTimeout > 0 {
+				// Compute the deadline to compare exactly with the HTTP deadline.
+				callerDeadline = time.Now().Add(tt.callerTimeout)
+				// Apply the earlier caller deadline.
+				deadlineCtx, cancelDeadline := context.WithDeadline(ctx, callerDeadline)
+				// Release the caller deadline after the test.
+				t.Cleanup(cancelDeadline)
+				// Pass the deadline-bearing context to Complete.
+				ctx = deadlineCtx
+			}
+			// Track an explicit provider deadline when configured.
+			var providerDeadline time.Time
+			// Set up the earlier provider deadline when requested.
+			if tt.providerTimeout > 0 {
+				// Compute the provider deadline to compare exactly with the HTTP deadline.
+				providerDeadline = time.Now().Add(tt.providerTimeout)
+				// Create an independent provider context with its own deadline.
+				deadlineCtx, cancelDeadline := context.WithDeadline(providerCtx, providerDeadline)
+				// Release the provider deadline after the test.
+				t.Cleanup(cancelDeadline)
+				// Use the provider's deadline-bearing context to build the request.
+				providerCtx = deadlineCtx
+			}
+			// Calculate the exact call deadline on the test clock.
+			wantCallDeadline := time.Now().Add(testTimeout)
+			// Prefer the earlier caller deadline if configured.
+			if !callerDeadline.IsZero() {
+				// Use the caller's tighter bound.
+				wantCallDeadline = callerDeadline
+			}
+			// Check the HTTP context without making a network request.
+			t.Cleanup(tsaiclient.SetHTTPDo(func(httpReq *http.Request) (*http.Response, error) {
+				// Fail if HTTP starts after cancellation during request construction.
+				if tt.cancelInBuild {
+					// Report the unexpected attempt to send the request.
+					t.Fatal("HTTP started after caller cancellation during request construction")
+				}
+				// Start with the expected call deadline.
+				wantDeadline := wantCallDeadline
+				// Use the provider deadline when it is earlier than the call deadline.
+				if !providerDeadline.IsZero() && providerDeadline.Before(wantDeadline) {
+					// Preserve the provider's tighter HTTP bound.
+					wantDeadline = providerDeadline
+				}
+				// Compare the HTTP deadline exactly with the expected bound.
+				if got, ok := httpReq.Context().Deadline(); !ok || !got.Equal(wantDeadline) {
+					// Report a missing or incorrect deadline.
+					t.Fatalf("HTTP deadline = %v (present: %v), want %v", got, ok, wantDeadline)
+				}
+				// Cancel the caller after the HTTP request has started when requested.
+				if tt.wantCause == context.Canceled {
+					// Cancel the call context, not the detached provider context.
+					cancel()
+				}
+				// Simulate a transport waiting for cancellation or timeout.
+				if tt.wantCause != nil {
+					// Block until the request context finishes on the test clock.
+					<-httpReq.Context().Done()
+					// Return the request context's actual error.
+					return nil, httpReq.Context().Err()
+				}
+				// Return a minimal successful response in cases without cancellation.
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			}))
+			// Execute Complete under the test clock.
+			_, err := client.Complete(ctx, req)
+			// Verify success or the expected context cause.
+			if !errors.Is(err, tt.wantCause) {
+				// Report the unexpected completion error.
+				t.Errorf("Complete error = %v, want %v", err, tt.wantCause)
+			}
+			// Verify the provider received the expected call deadline.
+			if !callDeadline.Equal(wantCallDeadline) {
+				// Report the deadline actually passed to the provider.
+				t.Errorf("call deadline = %v, want %v", callDeadline, wantCallDeadline)
+			}
 		}
-		// Compute how much time is left until the deadline.
-		remaining := time.Until(deadline)
-		// Fail the test when the remaining time is not approximately the configured timeout.
-		if remaining > testTimeout || remaining < testTimeout-time.Second {
-			t.Fatalf("deadline remaining %v, want %v within 1s slack", remaining, testTimeout)
-		}
-		// Return a minimal successful response.
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Body:       io.NopCloser(strings.NewReader("world")),
-		}, nil
-	})
-	// Restore the previous seam when the test finishes.
-	defer restore()
-	// Execute Complete under test.
-	_, err = client.Complete(context.Background(), req)
-	// Fail the test when Complete fails.
-	if err != nil {
-		t.Fatal(err)
+		// Exercise one context configuration.
+		t.Run(tt.name, func(t *testing.T) {
+			// Run the request and its context timers on a deterministic clock.
+			synctest.Test(t, run)
+		})
 	}
 }
