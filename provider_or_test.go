@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient_test
 
@@ -261,6 +263,21 @@ func TestOpenRouterValidateAttribution(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "unbracketed IPv6 referer",
+			setup: func() *tsaiclient.OpenRouter {
+				// Configure an IPv6 referer without the required brackets.
+				return tsaiclient.NewOpenRouter().WithReferer("https://2001:db8::1:8443/")
+			},
+			wantErr: true,
+		},
+		{
+			name: "bracketed IPv6 referer",
+			setup: func() *tsaiclient.OpenRouter {
+				// Configure an IPv6 referer with an explicit port.
+				return tsaiclient.NewOpenRouter().WithReferer("https://[2001:db8::1]:8443/")
+			},
+		},
+		{
 			name: "title with embedded newline",
 			setup: func() *tsaiclient.OpenRouter {
 				return tsaiclient.NewOpenRouter().
@@ -302,8 +319,23 @@ func TestOpenRouterValidateAttribution(t *testing.T) {
 	}
 }
 
-// TestOpenRouterValidateAPIKey tests rejection of missing and malformed API keys.
+// TestOpenRouterValidateAPIKey tests rejection of missing and malformed API
+// keys during provider validation and request construction.
 func TestOpenRouterValidateAPIKey(t *testing.T) {
+	// Construct a configuration that would otherwise allow request construction.
+	cfg, err := tsaiclient.NewConfig("openai/gpt-5")
+	// Fail if the configuration cannot be constructed.
+	if err != nil {
+		// Report the unexpected configuration error.
+		t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "NewConfig", Err: err}))
+	}
+	// Construct a valid request for the serial subtests.
+	req, err := tsaiclient.NewRequest("Hello")
+	// Fail if the request cannot be constructed.
+	if err != nil {
+		// Report the unexpected request error.
+		t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "NewRequest", Err: err}))
+	}
 	// Define test cases.
 	tests := []struct {
 		name   string // The name of the test case.
@@ -322,11 +354,24 @@ func TestOpenRouterValidateAPIKey(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Install the API key value under test.
 			t.Setenv("OPENROUTER_API_KEY", tt.apiKey)
-			// Validate an otherwise valid unattributed provider.
-			err := tsaiclient.NewOpenRouter().Validate()
-			// Fail if validation unexpectedly accepts the missing API key.
-			if err == nil {
+			// Construct an otherwise valid unattributed provider.
+			provider := tsaiclient.NewOpenRouter()
+			// Fail if provider validation accepts the missing or malformed key.
+			if err := provider.Validate(); err == nil {
+				// Report the missing provider validation error.
 				t.Fatal(tserr.NilFailed("OpenRouter.Validate"))
+			}
+			// Attempt to build a request using the same key.
+			httpReq, err := provider.BuildHTTPRequest(context.Background(), cfg, req)
+			// Fail if request construction accepts the missing or malformed key.
+			if err == nil {
+				// Report the missing request construction error.
+				t.Fatal(tserr.NilFailed("OpenRouter.BuildHTTPRequest"))
+			}
+			// Fail if an HTTP request was returned with the error.
+			if httpReq != nil {
+				// Report the unexpected request without exposing its headers.
+				t.Fatal("OpenRouter.BuildHTTPRequest returned a request with an invalid API key")
 			}
 		})
 	}
@@ -613,6 +658,27 @@ func TestOpenRouterParseHTTPResponseFirstChoicePolicy(t *testing.T) {
                 ]
             }`,
 			wantContent: "first",
+		},
+		{
+			name: "valid first choice ignores incompatible alternatives",
+			body: `{
+                "choices": [
+                    {"message":{"content":"first"},"finish_reason":"stop"},
+                    {"message":{"content":[{"type":"text","text":"second"}]}},
+                    false
+                ]
+            }`,
+			wantContent: "first",
+		},
+		{
+			name: "incompatible first choice is not bypassed",
+			body: `{
+                "choices": [
+                    {"message":{"content":[{"type":"text","text":"first"}]}},
+                    {"message":{"content":"second"},"finish_reason":"stop"}
+                ]
+            }`,
+			wantErrSub: "unmarshal response",
 		},
 		{
 			name: "failed first choice is not bypassed",
@@ -1122,8 +1188,8 @@ func TestOpenRouterBuildHTTPRequestInvalidTemperature(t *testing.T) {
 
 // TestOpenRouterBuildHTTPRequest tests full OpenRouter request construction.
 func TestOpenRouterBuildHTTPRequest(t *testing.T) {
-	// Install the API key expected in the authorization header.
-	t.Setenv("OPENROUTER_API_KEY", "test-key")
+	// Install a padded API key to check that the authorization header uses its trimmed value.
+	t.Setenv("OPENROUTER_API_KEY", " \ttest-key\n ")
 	// Define a context key type for context propagation.
 	type contextKey string
 	// Create a context carrying a test value.
@@ -1223,9 +1289,12 @@ func TestOpenRouterBuildHTTPRequest(t *testing.T) {
 		} `json:"messages"` // The messages sent to the provider.
 		MaxCompletionTokens int      `json:"max_completion_tokens"` // The configured generation limit.
 		Temperature         *float64 `json:"temperature"`           // The optional sampling temperature.
-		ReasoningEffort     string   `json:"reasoning_effort"`      // The configured reasoning effort.
-		SessionID           string   `json:"session_id"`            // The sticky routing session identifier.
-		Provider            struct {
+		Reasoning           struct {
+			Effort string `json:"effort"` // The configured reasoning effort.
+		} `json:"reasoning"` // The reasoning settings sent to OpenRouter.
+		LegacyReasoningEffort json.RawMessage `json:"reasoning_effort"` // The obsolete top-level field, which must be absent.
+		SessionID             string          `json:"session_id"`       // The sticky routing session identifier.
+		Provider              struct {
 			DataCollection string `json:"data_collection"` // The provider data collection policy.
 			ZDR            bool   `json:"zdr"`             // Whether zero data retention is required.
 		} `json:"provider"` // The upstream provider preferences.
@@ -1261,13 +1330,18 @@ func TestOpenRouterBuildHTTPRequest(t *testing.T) {
 			Want:   lpstats.FmtFloatPtr(wantTemperature, 3),
 		}))
 	}
-	// Verify the reasoning effort payload field.
-	if payload.ReasoningEffort != "high" {
+	// Verify the reasoning effort is nested under reasoning.
+	if payload.Reasoning.Effort != "high" {
 		t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{
-			Var:    "OpenRouter.BuildHTTPRequest payload reasoning_effort",
-			Actual: payload.ReasoningEffort,
+			Var:    "OpenRouter.BuildHTTPRequest payload reasoning.effort",
+			Actual: payload.Reasoning.Effort,
 			Want:   "high",
 		}))
+	}
+	// Reject any occurrence of the obsolete top-level field, even if null.
+	if payload.LegacyReasoningEffort != nil {
+		// Report the unexpected field value.
+		t.Errorf("unexpected top-level reasoning_effort: %s", payload.LegacyReasoningEffort)
 	}
 	// Verify the session ID payload field.
 	if payload.SessionID != "session-123" {
@@ -1495,6 +1569,7 @@ func TestOpenRouterBuildHTTPRequestDefaults(t *testing.T) {
 	for _, key := range []string{
 		"max_completion_tokens",
 		"temperature",
+		"reasoning",
 		"reasoning_effort",
 		"session_id",
 		"provider",
