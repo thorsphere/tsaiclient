@@ -1,12 +1,14 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient
 
 // Import packages.
 import (
-	"math"    // Import the math package for floating-point checks.
+	"fmt"     // Import the fmt package for formatting validation details.
 	"slices"  // Import the slices package for slice membership checks.
 	"strings" // Import the strings package for string manipulation.
 	"time"    // Import the time package for timeouts.
@@ -64,6 +66,7 @@ func (cfg *Config) WithModel(model string) *Config {
 }
 
 // WithMaxCompletionTokens sets the generation token cap and returns cfg.
+// A value of zero leaves the cap unspecified; Validate rejects negative values.
 func (cfg *Config) WithMaxCompletionTokens(maxCompletionTokens int) *Config {
 	// Set the generation token cap if cfg is not nil.
 	if cfg != nil {
@@ -115,6 +118,7 @@ func (cfg *Config) WithReasoningEffort(effort string) *Config {
 }
 
 // WithTimeout sets the per-call completion deadline and returns cfg.
+// A value of zero uses the default timeout; Validate rejects negative durations.
 func (cfg *Config) WithTimeout(timeout time.Duration) *Config {
 	// Set the timeout when cfg is non-nil.
 	if cfg != nil {
@@ -161,21 +165,14 @@ func (cfg *Config) Validate() error {
 	}
 	// Validate the sampling temperature only when it is configured.
 	if cfg.temperature != nil {
-		// Temperature must be a number, otherwise return an error.
-		if math.IsNaN(*cfg.temperature) {
+		// Reject any temperature outside the closed interval, including NaN and infinities.
+		if temperature := *cfg.temperature; !(minTemperature <= temperature && temperature <= maxTemperature) {
+			// Report the actual value and the inclusive bounds.
 			return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
 				F:      "configuration temperature",
-				Value:  lpstats.FmtFloatPtr(cfg.temperature, 0),
-				Detail: "expected a number between 0 and 2",
+				Value:  fmt.Sprint(temperature),
+				Detail: fmt.Sprintf("expected a finite number in [%g, %g] (inclusive)", minTemperature, maxTemperature),
 			})
-		}
-		// Temperature must be at least minTemperature, otherwise return an error.
-		if *cfg.temperature < minTemperature {
-			return tserr.Higherf(&tserr.HigherfArgs{Var: "temperature", LowerBound: minTemperature, Actual: *cfg.temperature})
-		}
-		// Temperature must be at most maxTemperature, otherwise return an error.
-		if *cfg.temperature > maxTemperature {
-			return tserr.Lowerf(&tserr.LowerfArgs{Var: "temperature", HigherBound: maxTemperature, Actual: *cfg.temperature})
 		}
 	}
 	// Return no error to indicate success.
