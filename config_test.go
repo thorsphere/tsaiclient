@@ -1,11 +1,14 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient_test
 
 // Import packages.
 import (
+	"errors"  // Import the errors package for unwrapping validation diagnostics.
 	"math"    // Import the math package for floating-point constants.
 	"strings" // Import the strings package for error detail checks.
 	"testing" // Import the testing package for subtests.
@@ -90,8 +93,7 @@ func TestConfigValidate(t *testing.T) {
 		clearTemperature    bool          // Whether to clear the temperature after setting it.
 		reasoningEffort     string        // The reasoning effort under test.
 		timeout             time.Duration // The per-call timeout under test.
-		wantErr             bool          // Whether an error is expected.
-		wantErrSub          string        // The expected error detail when validation fails.
+		wantErrSub          string        // The expected error detail; empty means validation should succeed.
 	}{
 		{
 			name:                "defaults with temperature unset",
@@ -99,7 +101,6 @@ func TestConfigValidate(t *testing.T) {
 			maxCompletionTokens: 0,
 			temperature:         nil,
 			reasoningEffort:     "",
-			wantErr:             false,
 		},
 		{
 			name:        "explicit positive zero",
@@ -117,15 +118,13 @@ func TestConfigValidate(t *testing.T) {
 			maxCompletionTokens: 1024,
 			temperature:         lpstats.PtrFloat(0.7),
 			reasoningEffort:     "medium",
-			wantErr:             false,
 		},
 		{
-			name:                "reasoning effort trimmed of whitespace",
+			name:                "trimmed reasoning effort and exact upper temperature bound",
 			model:               "open/for-5",
 			maxCompletionTokens: 512,
 			temperature:         lpstats.PtrFloat(2.0),
 			reasoningEffort:     "  high  ",
-			wantErr:             false,
 		},
 		{
 			name:             "clear valid temperature",
@@ -145,7 +144,7 @@ func TestConfigValidate(t *testing.T) {
 			maxCompletionTokens: 100,
 			temperature:         lpstats.PtrFloat(1.0),
 			reasoningEffort:     "low",
-			wantErr:             true,
+			wantErrSub:          "model cannot be empty",
 		},
 		{
 			name:                "negative max completion tokens",
@@ -153,7 +152,7 @@ func TestConfigValidate(t *testing.T) {
 			maxCompletionTokens: -1,
 			temperature:         lpstats.PtrFloat(1.0),
 			reasoningEffort:     "low",
-			wantErr:             true,
+			wantErrSub:          "maximum completion tokens",
 		},
 		{
 			name:                "invalid reasoning effort",
@@ -161,7 +160,7 @@ func TestConfigValidate(t *testing.T) {
 			maxCompletionTokens: 100,
 			temperature:         lpstats.PtrFloat(1.0),
 			reasoningEffort:     "ultra",
-			wantErr:             true,
+			wantErrSub:          `reasoning effort "ultra"`,
 		},
 		{
 			name:                "temperature is NaN",
@@ -169,40 +168,35 @@ func TestConfigValidate(t *testing.T) {
 			maxCompletionTokens: 100,
 			temperature:         lpstats.PtrFloat(math.NaN()),
 			reasoningEffort:     "none",
-			wantErr:             true,
-			wantErrSub:          "configuration temperature",
+			wantErrSub:          `configuration temperature "NaN"`,
 		},
 		{
 			name:        "temperature is positive infinity",
 			model:       "open/for-5",
 			temperature: lpstats.PtrFloat(math.Inf(1)),
-			wantErr:     true,
-			wantErrSub:  "temperature",
+			wantErrSub:  `configuration temperature "+Inf"`,
 		},
 		{
 			name:        "temperature is negative infinity",
 			model:       "open/for-5",
 			temperature: lpstats.PtrFloat(math.Inf(-1)),
-			wantErr:     true,
-			wantErrSub:  "temperature",
+			wantErrSub:  `configuration temperature "-Inf"`,
 		},
 		{
-			name:                "temperature below minimum",
+			name:                "temperature immediately below minimum",
 			model:               "open/for-5",
 			maxCompletionTokens: 100,
-			temperature:         lpstats.PtrFloat(-0.1),
+			temperature:         lpstats.PtrFloat(math.Nextafter(0, -1)),
 			reasoningEffort:     "minimal",
-			wantErr:             true,
-			wantErrSub:          "temperature",
+			wantErrSub:          "expected a finite number in [0, 2] (inclusive)",
 		},
 		{
-			name:                "temperature above maximum",
+			name:                "temperature immediately above maximum",
 			model:               "open/for-5",
 			maxCompletionTokens: 100,
-			temperature:         lpstats.PtrFloat(2.1),
+			temperature:         lpstats.PtrFloat(math.Nextafter(2, 3)),
 			reasoningEffort:     "xhigh",
-			wantErr:             true,
-			wantErrSub:          "temperature",
+			wantErrSub:          "expected a finite number in [0, 2] (inclusive)",
 		},
 		{
 			name:                "whitespace-only reasoning effort trims to omitted",
@@ -210,7 +204,6 @@ func TestConfigValidate(t *testing.T) {
 			maxCompletionTokens: 512,
 			temperature:         lpstats.PtrFloat(1.0),
 			reasoningEffort:     "   ",
-			wantErr:             false,
 		},
 		{
 			name:                "negative timeout",
@@ -219,16 +212,15 @@ func TestConfigValidate(t *testing.T) {
 			temperature:         lpstats.PtrFloat(1.0),
 			reasoningEffort:     "low",
 			timeout:             -1 * time.Second,
-			wantErr:             true,
+			wantErrSub:          "timeout",
 		},
 		{
-			name:                "zero timeout falls back to default",
+			name:                "zero timeout is valid",
 			model:               "open/for-5",
 			maxCompletionTokens: 100,
 			temperature:         lpstats.PtrFloat(1.0),
 			reasoningEffort:     "low",
 			timeout:             0,
-			wantErr:             false,
 		},
 		{
 			name:                "positive timeout",
@@ -237,7 +229,6 @@ func TestConfigValidate(t *testing.T) {
 			temperature:         lpstats.PtrFloat(1.0),
 			reasoningEffort:     "low",
 			timeout:             5 * time.Minute,
-			wantErr:             false,
 		},
 	}
 	// Iterate over test cases.
@@ -274,21 +265,33 @@ func TestConfigValidate(t *testing.T) {
 			// Validate the configuration.
 			err = cfg.Validate()
 			// Check whether an expected error was missing.
-			if tt.wantErr && err == nil {
+			if tt.wantErrSub != "" && err == nil {
+				// Report the missing validation error.
 				t.Fatal(tserr.NilFailed("Validate"))
 			}
 			// Check whether an unexpected error was returned.
-			if !tt.wantErr && err != nil {
+			if tt.wantErrSub == "" && err != nil {
+				// Report the unexpected validation error.
 				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Validate", Err: err}))
 			}
-			// Verify temperature failures identify the invalid setting.
-			if tt.wantErrSub != "" && err != nil && !strings.Contains(err.Error(), tt.wantErrSub) {
-				// Report the unexpected error detail.
-				t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{
-					Var:    "Validate error detail",
-					Actual: err.Error(),
-					Want:   tt.wantErrSub,
-				}))
+			// Inspect the plain-text diagnostic when validation fails.
+			if err != nil {
+				// Unwrap the JSON envelope to read the original message.
+				detail := errors.Unwrap(err)
+				// Verify the underlying diagnostic exists.
+				if detail == nil {
+					// Report the missing diagnostic.
+					t.Fatal(tserr.NilFailed("errors.Unwrap"))
+				}
+				// Verify the diagnostic identifies the invalid setting or constraint.
+				if !strings.Contains(detail.Error(), tt.wantErrSub) {
+					// Report the unexpected error detail.
+					t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{
+						Var:    "Validate error detail",
+						Actual: detail.Error(),
+						Want:   tt.wantErrSub,
+					}))
+				}
 			}
 		})
 	}
