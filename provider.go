@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package tsaiclient
 
@@ -41,96 +43,61 @@ type Provider interface {
 // validateHTTPSURL returns an error if rawURL is empty, contains whitespace,
 // cannot be parsed as a hierarchical HTTPS URL with a valid host and optional
 // port, or contains user credentials, a query string, or a fragment. The
-// parameter field names the URL setting in returned errors. Returned errors
-// redact user credentials, password, query string, and fragment, but echo the
-// scheme, host, port, and path; rawURL must therefore not carry secrets in
-// its path.
+// parameter field names the URL setting in returned errors. Errors describe
+// why validation failed without echoing any part of rawURL.
 func validateHTTPSURL(field, rawURL string) error {
 	// Return an error if the URL is empty or whitespace-only.
 	if strings.TrimSpace(rawURL) == "" {
 		return tserr.Empty(field)
 	}
-	// Return an error if the URL contains any whitespace.
-	if strings.ContainsFunc(rawURL, unicode.IsSpace) {
+	// Build format errors without exposing the URL or the parser's error text.
+	invalidURL := func(detail string) error {
+		// Return the setting name and reason with a fully redacted value.
 		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
 			F:      field,
 			Value:  "<redacted>",
-			Detail: "unexpected whitespace",
+			Detail: detail,
 		})
+	}
+	// Return an error if the URL contains any whitespace.
+	if strings.ContainsFunc(rawURL, unicode.IsSpace) {
+		return invalidURL("unexpected whitespace")
 	}
 	// Parse the URL to inspect its components.
 	u, err := url.Parse(rawURL)
 	// Return an error if the URL cannot be parsed.
 	if err != nil {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  "<redacted>",
-			Detail: "malformed URL",
-		})
+		return invalidURL("malformed URL")
 	}
-	// Record whether the URL carried a query string before stripping it for safe error reporting.
-	hasQuery := u.RawQuery != "" || u.ForceQuery
-	// Record whether the URL carried a fragment before stripping it for safe error reporting.
-	hasFragment := u.Fragment != "" || strings.Contains(rawURL, "#")
-	// Record whether the URL carried user credentials before stripping them for safe error reporting.
-	hasUser := u.User != nil
-	// Strip query, fragment, and user credentials so they are never echoed in error values.
-	u.RawQuery = ""
-	// Clear the bare question-mark flag before formatting the redacted URL.
-	u.ForceQuery = false
-	// Clear the fragment before formatting the redacted URL.
-	u.Fragment = ""
-	// Drop user credentials before formatting the redacted URL.
-	u.User = nil
-	// Format the stripped URL for safe error reporting.
-	safeURL := u.Redacted()
 	// Return an error if the URL is opaque rather than hierarchical.
 	if u.Opaque != "" {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  "<redacted>",
-			Detail: "unexpected opaque URL",
-		})
+		return invalidURL("unexpected opaque URL")
 	}
 	// Return an error if the URL does not use HTTPS.
 	if u.Scheme != "https" {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  safeURL,
-			Detail: "expected scheme https",
-		})
+		return invalidURL("expected scheme https")
 	}
 	// Return an error if the URL contained user credentials.
-	if hasUser {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  "<redacted>",
-			Detail: "unexpected user credentials",
-		})
+	if u.User != nil {
+		return invalidURL("unexpected user credentials")
 	}
+	// Extract the hostname once, without URL brackets or an explicit port.
+	host := u.Hostname()
 	// Return an error if the URL has no host.
-	if u.Hostname() == "" {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  safeURL,
-			Detail: "expected a host",
-		})
+	if host == "" {
+		return invalidURL("expected a host")
 	}
 	// Return an error if the host is neither an IP literal nor a valid DNS name.
-	if !validHostname(u.Hostname()) {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  safeURL,
-			Detail: "invalid host",
-		})
+	if !validHostname(host) {
+		return invalidURL("invalid host")
+	}
+	// Require brackets for IPv6 literals and disallow them for IPv4 and DNS names.
+	if strings.Contains(host, ":") != strings.HasPrefix(u.Host, "[") {
+		return invalidURL("host brackets must enclose an IPv6 literal")
 	}
 	// Return an error if the host has a trailing colon with an empty port.
 	if strings.HasSuffix(u.Host, ":") {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  safeURL,
-			Detail: "empty port",
-		})
+		return invalidURL("empty port")
 	}
 	// Validate the port number when an explicit port is present.
 	if portStr := u.Port(); portStr != "" {
@@ -138,28 +105,16 @@ func validateHTTPSURL(field, rawURL string) error {
 		port, err := strconv.Atoi(portStr)
 		// Return an error if the port overflows or is outside [1, 65535].
 		if err != nil || port < minPort || port > maxPort {
-			return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-				F:      field,
-				Value:  safeURL,
-				Detail: "invalid port",
-			})
+			return invalidURL("invalid port")
 		}
 	}
 	// Return an error if the URL contains a query string.
-	if hasQuery {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  safeURL,
-			Detail: "unexpected query string",
-		})
+	if u.RawQuery != "" || u.ForceQuery {
+		return invalidURL("unexpected query string")
 	}
-	// Return an error if the URL contains a fragment.
-	if hasFragment {
-		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{
-			F:      field,
-			Value:  safeURL,
-			Detail: "unexpected fragment",
-		})
+	// Return an error if the URL contains a fragment, including a bare hash.
+	if strings.Contains(rawURL, "#") {
+		return invalidURL("unexpected fragment")
 	}
 	// Return no error to indicate success.
 	return nil
@@ -182,6 +137,7 @@ func validHostname(host string) bool {
 		if zone == len(host)-1 || !strings.Contains(host[:zone], ":") {
 			return false
 		}
+		// Keep only the address when checking whether the host is an IP literal.
 		ipHost = host[:zone]
 	}
 	// Return true to indicate the host is an IP literal.
