@@ -1,10 +1,12 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 // Package tsaiclient provides a lightweight, provider-agnostic client for
 // unified AI chat-completion integration. A Client combines a validated
-// Config-model, token cap, optional temperature, reasoning effort, and per-call
+// Config—model, token cap, optional temperature, reasoning effort, and per-call
 // timeout, with a Provider that formats requests and normalizes responses,
 // and completes prompts through a single deadline-bounded Complete call.
 // Results include content, requested reasoning effort, truncation status,
@@ -14,8 +16,8 @@
 // actionable guidance without echoing credentials. The built-in OpenRouter
 // provider reads its API key from the OPENROUTER_API_KEY environment variable
 // and supports strict privacy mode that restricts routing to Zero Data
-// Retention endpoints and forbids upstream data collection. Retry policy is
-// deliberately left to the caller: Complete attempts each call exactly once.
+// Retention endpoints and forbids upstream data collection. Complete leaves
+// retries of transient failures to the caller.
 package tsaiclient
 
 // Import packages.
@@ -61,6 +63,16 @@ var defaultHTTPClient = &http.Client{}
 // httpDo is the package-level seam for executing HTTP requests.
 var httpDo = defaultHTTPClient.Do
 
+// copyClientConfig returns an independent copy of the non-nil cfg.
+func copyClientConfig(cfg *Config) Config {
+	// Copy the scalar settings.
+	cfgCopy := *cfg
+	// Copy the optional temperature so the configurations do not share its value.
+	cfgCopy.temperature = lpstats.CopyFloatPtr(cfg.temperature)
+	// Return the independent configuration.
+	return cfgCopy
+}
+
 // NewClient returns a Client configured with provider and an independent copy
 // of cfg. It returns an error if cfg or provider is nil or invalid.
 func NewClient(cfg *Config, provider Provider) (*Client, error) {
@@ -80,10 +92,8 @@ func NewClient(cfg *Config, provider Provider) (*Client, error) {
 	if err := provider.Validate(); err != nil {
 		return nil, err
 	}
-	// Copy the configuration to avoid mutating the original.
-	cfgCopy := *cfg
-	// Copy the optional temperature so the two configurations do not share its value.
-	cfgCopy.temperature = lpstats.CopyFloatPtr(cfg.temperature)
+	// Snapshot the caller configuration for use across completions.
+	cfgCopy := copyClientConfig(cfg)
 	// Return the initialized client.
 	return &Client{cfg: &cfgCopy, provider: provider}, nil
 }
@@ -93,9 +103,10 @@ func NewClient(cfg *Config, provider Provider) (*Client, error) {
 // configuration, not the effort actually used by the provider. It returns an
 // error if the receiver, ctx, or req is nil
 // or invalid, or if the request fails or the response is unusable. Complete
-// attempts the call exactly once; retrying transient failures is the caller's
-// responsibility. The ctx deadline bounds the whole call; when it expires the in-flight
-// request is canceled and the error wrapping context.DeadlineExceeded is returned.
+// does not retry transient failures. The earlier of the ctx deadline and the
+// configured timeout bounds the HTTP request and response body read. Provider
+// validation, request building, and response parsing run synchronously; the
+// client cannot interrupt provider code that does not honor cancellation.
 func (c *Client) Complete(ctx context.Context, req *Request) (Result, error) {
 	// Return an error if the client is nil.
 	if c == nil {
@@ -139,8 +150,10 @@ func (c *Client) Complete(ctx context.Context, req *Request) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	// Release the timer resources when the call finishes.
 	defer cancel()
+	// Isolate the client configuration from provider mutations during this call.
+	cfg := copyClientConfig(c.cfg)
 	// Build the HTTP request for the configured provider.
-	httpReq, err := c.provider.BuildHTTPRequest(ctx, c.cfg, req)
+	httpReq, err := c.provider.BuildHTTPRequest(ctx, &cfg, req)
 	// Return an empty result and an error if building request fails.
 	if err != nil {
 		return Result{}, err
@@ -149,8 +162,29 @@ func (c *Client) Complete(ctx context.Context, req *Request) (Result, error) {
 	if httpReq == nil {
 		return Result{}, tserr.Empty("http request")
 	}
+	// Do not start HTTP if the call was canceled or expired during request construction.
+	if err := ctx.Err(); err != nil {
+		// Preserve the context error for errors.Is checks.
+		return Result{}, tserr.ContextDone(err)
+	}
+	// Read the deadline guaranteed by WithTimeout.
+	deadline, _ := ctx.Deadline()
+	// Bound even a detached provider request, preserving its values and any earlier deadline.
+	httpCtx, cancelHTTP := context.WithDeadline(httpReq.Context(), deadline)
+	// Release the HTTP deadline resources when Complete returns.
+	defer cancelHTTP()
+	// Forward cancellation even when the provider did not use the supplied context.
+	stop := context.AfterFunc(ctx, func() {
+		// Let the HTTP deadline itself signal expiry as DeadlineExceeded.
+		if ctx.Err() == context.Canceled {
+			// Cancel the HTTP request when the caller explicitly canceled.
+			cancelHTTP()
+		}
+	})
+	// Unregister the cancellation callback when it is no longer needed.
+	defer stop()
 	// Send the HTTP request.
-	resp, err := httpDo(httpReq)
+	resp, err := httpDo(httpReq.WithContext(httpCtx))
 	// Return an empty result and an error if sending request fails.
 	if err != nil {
 		return Result{}, tserr.Op(&tserr.OpArgs{Op: "send request", Fn: c.provider.Name(), Err: err})
