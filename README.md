@@ -173,9 +173,12 @@ into the standard structured `Envelope`:
   defined by your prompt contract; the library does not interpret it.
 
 The returned `JSONResult` carries the `Envelope` alongside the completion
-metadata (`Model`, `ReasoningEffort`, `Truncated`, and `Usage`). When the
-completion succeeds but the envelope fails to decode, this metadata is still
-available. `CompleteJSON` expects a JSON object with both `findings` and
+metadata (`Model`, `ReasoningEffort`, `Truncated`, and `Usage`) and `Elapsed`,
+a `time.Duration` measuring the call to `Complete`, including provider
+request and response handling but excluding envelope decoding. `Elapsed`
+is reported even if completion or decoding fails. When the completion
+succeeds but decoding fails, the other completion metadata is also available.
+`CompleteJSON` expects a JSON object with both `findings` and
 `confidence` present and non-null; it ignores unknown fields. Update prompts
 and fixtures that omitted either field or used `null`. Send `[]` for no
 findings and an explicit confidence number (`0` is accepted). If marshaling
