@@ -14,6 +14,7 @@ import (
 	"slices"   // Import the slices package for finding slice comparison.
 	"strings"  // Import the strings package for response bodies.
 	"testing"  // Import the testing package for subtests.
+	"time"     // Import the time package for bounding completion duration.
 
 	"github.com/thorsphere/tsaiclient" // Import the tsaiclient package for testing.
 	"github.com/thorsphere/tserr"      // Import the tserr package for error handling.
@@ -384,8 +385,14 @@ func TestClientCompleteJSON(t *testing.T) {
 			})
 			// Restore the previous HTTP execution function when the subtest ends.
 			t.Cleanup(restore)
+			// Start timing the full call to bound the reported completion duration.
+			start := time.Now()
 			// Execute CompleteJSON under test.
 			got, err := tt.client.CompleteJSON(tt.ctx, tt.req)
+			// Verify that the reported duration is positive and fits within the full call, including on error paths.
+			if total := time.Since(start); got.Elapsed <= 0 || got.Elapsed > total {
+				t.Errorf("CompleteJSON elapsed = %v, want a positive duration no larger than %v", got.Elapsed, total)
+			}
 			// Check whether an expected error was missing.
 			if tt.wantErr && err == nil {
 				t.Fatal(tserr.NilFailed("CompleteJSON"))
