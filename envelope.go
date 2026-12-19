@@ -11,6 +11,7 @@ import (
 	"context"       // Import the context package for request cancellation.
 	"encoding/json" // Import the json package for decoding envelope JSON.
 	"strings"       // Import the strings package for code fence stripping.
+	"time"          // Import the time package for measuring completion duration.
 
 	"github.com/thorsphere/tserr" // Import the tserr package for error handling.
 )
@@ -27,11 +28,12 @@ type Envelope struct {
 // JSONResult holds a decoded envelope alongside the underlying completion
 // metadata. Its Envelope is usable only when CompleteJSON returns no error.
 type JSONResult struct {
-	Envelope        Envelope // The decoded structured response.
-	Model           string   // The identifier of the model that actually served the call, as reported by the provider; empty when the provider reported none.
-	ReasoningEffort string   // The configured effort for the request; empty when unset. It does not indicate what the provider used.
-	Truncated       bool     // True when generation hit the token limit (the JSON may be incomplete).
-	Usage           Usage    // Token counts and cost for logging/metering.
+	Envelope        Envelope      // The decoded structured response.
+	Model           string        // The identifier of the model that actually served the call, as reported by the provider; empty when the provider reported none.
+	ReasoningEffort string        // The configured effort for the request; empty when unset. It does not indicate what the provider used.
+	Truncated       bool          // True when generation hit the token limit (the JSON may be incomplete).
+	Usage           Usage         // Token counts and cost for logging/metering.
+	Elapsed         time.Duration // The time spent in Complete, excluding envelope decoding, even when Complete fails.
 }
 
 // CompleteJSON returns the completion of req with its response content
@@ -52,10 +54,12 @@ type JSONResult struct {
 // returned JSONResult carries the completion metadata in both the success
 // and the error case.
 func (c *Client) CompleteJSON(ctx context.Context, req *Request) (JSONResult, error) {
+	// Start timing before invoking Complete so the measurement includes the entire call.
+	start := time.Now()
 	// Complete the request to obtain the normalized completion result.
 	res, err := c.Complete(ctx, req)
-	// Preserve the completion metadata for the returned result.
-	jsonRes := JSONResult{Model: res.Model, ReasoningEffort: res.ReasoningEffort, Truncated: res.Truncated, Usage: res.Usage}
+	// Preserve the completion metadata and elapsed time before handling errors or decoding.
+	jsonRes := JSONResult{Elapsed: time.Since(start), Model: res.Model, ReasoningEffort: res.ReasoningEffort, Truncated: res.Truncated, Usage: res.Usage}
 	// Return the metadata and the error when the completion call failed.
 	if err != nil {
 		return jsonRes, err
